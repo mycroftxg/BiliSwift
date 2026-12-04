@@ -15,6 +15,7 @@ import OSLog
     private var lastPlayableVideo:MediaTrack?
     @ObservationIgnored private var endObserver:NSObjectProtocol?
     init() {
+        setPreventsSleepDuringPlayback(true)
         endObserver=NotificationCenter.default.addObserver(forName:.AVPlayerItemDidPlayToEndTime,object:nil,queue:.main) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
@@ -30,6 +31,10 @@ import OSLog
         }
         NowPlayingCenter.shared.attach(self)
     }
+    func setPreventsSleepDuringPlayback(_ enabled: Bool) {
+        player.preventsDisplaySleepDuringVideoPlayback = enabled
+    }
+
     /// 从头播放。
     func replay() {
         ended=false

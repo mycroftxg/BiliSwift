@@ -1,8 +1,8 @@
 {
-  "version": "0.7.4",
-  "build": 212,
-  "dmg": "BiliSwift-0.7.4.dmg",
-  "sha256": "eedd61d1d7aee626c828e156f80d1f7bd8a9af58460199c9e7bed5490d828ca8",
-  "notes": "改进 TMDB 别名和季号匹配，补查图库横幅并尝试备选图片。",
-  "page": "https://github.com/mycroftxg/BiliSwift/releases/tag/v0.7.4"
+  "version": "0.7.5",
+  "build": 213,
+  "dmg": "BiliSwift-0.7.5.dmg",
+  "sha256": "ce4f151f2ed746e9deb6dde40bf4db2327545631dd9a506f8f31b0af964a7cb8",
+  "notes": "播放视频时默认阻止系统自动休眠，可在播放设置关闭。",
+  "page": "https://github.com/mycroftxg/BiliSwift/releases/tag/v0.7.5"
 }

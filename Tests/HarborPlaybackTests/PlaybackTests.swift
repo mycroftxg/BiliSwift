@@ -268,3 +268,15 @@ import HarborCore
         #expect(image != nil)
     }
 }
+
+@Test @MainActor func preventPlaybackSleepDefaultsOnAndCanBeDisabled() throws {
+    let oldSettings = try JSONDecoder().decode(PreferenceValues.self, from: Data("{}".utf8))
+    #expect(oldSettings.preventSleepDuringPlayback)
+    var preferences = oldSettings
+    preferences.preventSleepDuringPlayback = false
+    let saved = try JSONDecoder().decode(PreferenceValues.self, from: JSONEncoder().encode(preferences))
+    let controller = PlaybackController()
+    #expect(controller.player.preventsDisplaySleepDuringVideoPlayback)
+    controller.setPreventsSleepDuringPlayback(saved.preventSleepDuringPlayback)
+    #expect(!controller.player.preventsDisplaySleepDuringVideoPlayback)
+}

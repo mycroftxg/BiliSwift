@@ -16,6 +16,9 @@ import HarborCore
                 .environment(account).environment(library).environment(playback).environment(preferences).environment(presentation)
                 .frame(minWidth:860,minHeight:600)
                 .preferredColorScheme(preferences.colorScheme)
+                .onChange(of: preferences.values.preventSleepDuringPlayback, initial: true) { _, enabled in
+                    playback.setPreventsSleepDuringPlayback(enabled)
+                }
                 .task { playback.preferences=preferences;await account.restore() }
                 .task {
                     guard !checkedOnLaunch else { return }
@@ -28,6 +31,10 @@ import HarborCore
                 }
         }.defaultSize(width:1320,height:860)
             .commands { CommandGroup(after:.newItem) { Button("暂停／继续播放") { playback.toggle() }.keyboardShortcut("p",modifiers:[.command,.shift]) } }
-        Settings { SettingsView().environment(updater).environment(account).environment(library).environment(playback).environment(preferences).preferredColorScheme(preferences.colorScheme) }
+        Settings { SettingsView()
+                .onChange(of: preferences.values.preventSleepDuringPlayback) { _, enabled in
+                    playback.setPreventsSleepDuringPlayback(enabled)
+                }
+                .environment(updater).environment(account).environment(library).environment(playback).environment(preferences).preferredColorScheme(preferences.colorScheme) }
     }
 }

@@ -11,6 +11,7 @@ struct PreferenceValues:Codable,Equatable {
     var resume=true
     var autoPlay=false
     var backgroundPlayback=true
+    var preventSleepDuringPlayback = true
     var autoHide=true
     var lowPowerMode=false
     var updateSource="auto"
@@ -28,7 +29,7 @@ struct PreferenceValues:Codable,Equatable {
     var tmdbEnabled = false
     var activeTMDBToken: String { tmdbEnabled ? tmdbToken : "" }
     init() {}
-    enum CodingKeys:String,CodingKey {case appearance,quality,preferredFormat,codec,volume,rate,resume,autoPlay,backgroundPlayback,autoHide,lowPowerMode,hideDelay,updateSource,danmaku,danmakuOpacity,danmakuSize,danmakuSpeed,danmakuDensity,subtitleSize,syncHistory,saveHistory,channelIDs,tmdbToken,tmdbEnabled}
+    enum CodingKeys:String,CodingKey {case appearance,quality,preferredFormat,codec,volume,rate,resume,autoPlay,backgroundPlayback,preventSleepDuringPlayback,autoHide,lowPowerMode,hideDelay,updateSource,danmaku,danmakuOpacity,danmakuSize,danmakuSpeed,danmakuDensity,subtitleSize,syncHistory,saveHistory,channelIDs,tmdbToken,tmdbEnabled}
     init(from decoder:Decoder) throws {
         let c=try decoder.container(keyedBy:CodingKeys.self)
         appearance=try c.decodeIfPresent(String.self,forKey:.appearance) ?? "system"
@@ -40,6 +41,7 @@ struct PreferenceValues:Codable,Equatable {
         resume=try c.decodeIfPresent(Bool.self,forKey:.resume) ?? true
         autoPlay=try c.decodeIfPresent(Bool.self,forKey:.autoPlay) ?? false
         backgroundPlayback=try c.decodeIfPresent(Bool.self,forKey:.backgroundPlayback) ?? true
+        preventSleepDuringPlayback = try c.decodeIfPresent(Bool.self, forKey: .preventSleepDuringPlayback) ?? true
         autoHide=try c.decodeIfPresent(Bool.self,forKey:.autoHide) ?? true
         lowPowerMode=try c.decodeIfPresent(Bool.self,forKey:.lowPowerMode) ?? false
         updateSource=try c.decodeIfPresent(String.self,forKey:.updateSource) ?? "auto"
