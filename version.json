@@ -1,7 +1,7 @@
 {
-  "version": "0.7.6",
-  "build": 218,
-  "dmg": "BiliSwift-0.7.6.dmg",
-  "notes": "更稳定的画质与音轨切换，新增 AI 字幕，优化弹幕、评论和观看记录。",
-  "page": "https://github.com/mycroftxg/BiliSwift/releases/tag/v0.7.6"
+  "version": "0.7.7",
+  "build": 219,
+  "dmg": "BiliSwift-0.7.7.dmg",
+  "notes": "玻璃播放器工具栏，选集和发弹幕一键直达，画质菜单打开时弹幕仍保持连续。",
+  "page": "https://github.com/mycroftxg/BiliSwift/releases/tag/v0.7.7"
 }

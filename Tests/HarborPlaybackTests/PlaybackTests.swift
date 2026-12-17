@@ -309,7 +309,8 @@ import HarborCore
     let view = VStack(spacing:20) {
         ForEach(0..<3) { i in
             PlayerToolbar(live:i==1, comments:i != 0, danmaku:i != 1, quality:["1080P+","蓝光","4K"][i],
-                          fullScreen:false, tight:i==2, toggleComments:{},toggleDanmaku:{},openQuality:{},openMore:{},toggleFullScreen:{})
+                          fullScreen:false,tight:i==2,iconOnlyQuality:i==2,showEpisodes:true,activeMenu:.constant(nil),
+                          toggleComments:{},toggleDanmaku:{},toggleFullScreen:{},open:{ _ in }) { _ in EmptyView() }
                 .fixedSize()
         }
     }.padding(20).background(Color(white:0.12)).environment(\.colorScheme,.dark)
