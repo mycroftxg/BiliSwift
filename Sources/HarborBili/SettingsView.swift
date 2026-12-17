@@ -44,7 +44,7 @@ struct SettingsView:View {
         defer { tmdbChecking = false }
         do {
             try await TMDBPosters.validate(token: token)
-            preferences.values.tmdbToken = token
+            try preferences.storeToken(token)
             preferences.values.tmdbEnabled = true
             preferences.refreshArtwork()
             tmdbDraft = ""
@@ -72,11 +72,21 @@ struct SettingsView:View {
                 } else { Button("登录哔哩哔哩") { login=true }.buttonStyle(.glassProminent) }
             }
             Section("会员") {
-                Text("会员画质与音轨以账号权限和片源为准。高级格式的实际输出状态可在播放器信息中查看。")
-                    .font(.callout).foregroundStyle(.secondary)
-                Button("管理大会员 ↗") { openURL(URL(string:"https://account.bilibili.com/big")!) }
+                if account.loggedIn {
+                    Label(account.vip ? "大会员权益已生效" : "当前为普通账号", systemImage: account.vip ? "crown.fill" : "person.crop.circle")
+                    Text(account.vip ? "会员画质还需片源和设备支持。单独付费的影片请查看购买记录。" : "部分影片和高画质需要大会员。已开通或续费？刷新后重新查看可用画质。")
+                        .font(.callout).foregroundStyle(.secondary)
+                    if account.needsLogin {
+                        Button("重新登录") { login = true }.buttonStyle(.glassProminent)
+                    } else {
+                        Button("刷新账号权益") { Task { if await account.refreshAccess() { account.message = "已刷新 · " + account.viewer.title } } }.disabled(account.busy)
+                    }
+                    Button(account.vip ? "管理大会员 ↗" : "查看大会员权益 ↗") { openURL(URL(string:"https://account.bilibili.com/big")!) }
+                } else {
+                    Text("登录后可查看账号的会员状态及可用画质。部分影片需要单独购买。").foregroundStyle(.secondary)
+                }
             }
-            if let message=account.message { Text(message).foregroundStyle(.red) }
+            if let message=account.message { Text(message).foregroundStyle(message.hasPrefix("已刷新") ? Color.secondary : Color.red) }
         case .appearance:
             Section("显示") {
                 Picker("外观",selection:$prefs.values.appearance) { Text("跟随系统").tag("system");Text("浅色").tag("light");Text("深色").tag("dark") }.pickerStyle(.segmented)
@@ -91,6 +101,7 @@ struct SettingsView:View {
                 Toggle("使用 TMDB 图片", isOn: $prefs.values.tmdbEnabled)
                     .disabled(prefs.values.tmdbToken.isEmpty || tmdbChecking)
                     .onChange(of: prefs.values.tmdbEnabled) { _, _ in prefs.refreshArtwork() }
+                if let warning=prefs.credentialError { Text(warning).foregroundStyle(.orange) }
                 LabeledContent("状态", value: prefs.values.tmdbToken.isEmpty ? "未配置" : prefs.values.tmdbEnabled ? "已启用" : "已停用")
                 SecureField(prefs.values.tmdbToken.isEmpty ? "粘贴 API 读取访问令牌" : "粘贴新令牌以替换", text: $tmdbDraft)
                     .textFieldStyle(.roundedBorder)
@@ -109,6 +120,7 @@ struct SettingsView:View {
             }
         case .playback:
             Section("默认播放") {
+                Text("默认画质用于选择当前可播放的线路。播放器的画质菜单会标明登录、会员和设备限制。").font(.caption).foregroundStyle(.secondary)
                 Picker("默认画质",selection:$prefs.values.quality) { Text("均衡 · 最高 1080P").tag("balanced");Text("节省流量 · 最高 480P").tag("data");Text("优先清晰 · 最高可用 SDR").tag("highest") }
                 Picker("视频编码偏好",selection:$prefs.values.codec) { Text("自动 · 优先兼容").tag("auto");Text("H.264").tag("avc1");Text("HEVC").tag("hevc");Text("AV1").tag("av01") }
                 Picker("默认播放高级格式",selection:$prefs.values.preferredFormat) {
@@ -143,11 +155,20 @@ struct SettingsView:View {
                 Text("开启系统减少动态效果时，弹幕将采用静态显示。复杂高级弹幕暂不呈现。")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Section("字幕") { Picker("字幕字号",selection:$prefs.values.subtitleSize) { Text("小").tag(17.0);Text("标准").tag(20.0);Text("大").tag(25.0);Text("特大").tag(30.0) };Text("字幕语言在播放器中选择，取决于片源提供的字幕。 ").font(.caption).foregroundStyle(.secondary) }
+            Section("字幕") {
+                Toggle("播放时自动加载字幕", isOn: $prefs.values.autoSubtitles)
+                Picker("字幕字号",selection:$prefs.values.subtitleSize) { Text("小").tag(17.0);Text("标准").tag(20.0);Text("大").tag(25.0);Text("特大").tag(30.0) }
+                Text("优先选择中文，同语言优先使用原字幕。B 站 AI 字幕可能需要登录，仅部分视频提供。").font(.caption).foregroundStyle(.secondary) }
         case .privacy:
             Section("观看记录") {
                 Toggle("保存本机观看进度",isOn:$prefs.values.saveHistory)
                 Toggle("登录后同步观看进度到哔哩哔哩",isOn:$prefs.values.syncHistory)
+                if library.legacyAvailable {
+                    Button("将旧版共享记录导入当前身份") {
+                        do { try library.importLegacy() } catch { library.notice=error.localizedDescription }
+                    }
+                    Text("导入后旧记录会归入当前账号或访客，原文件保留为备份。").font(.caption).foregroundStyle(.secondary)
+                }
                 LabeledContent("本机记录",value:"\(library.records.count) 条")
                 Button("清除本机观看记录…",role:.destructive) { clearHistory=true }
             }

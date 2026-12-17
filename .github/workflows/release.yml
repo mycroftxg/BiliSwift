@@ -30,5 +30,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          awk 'NR > 1 && /^# / { exit } NR > 1 { print }' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+          echo "Build $(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' Scripts/Info.plist)" > "$RUNNER_TEMP/release-notes.md"
+          awk 'NR > 1 && /^# / { exit } NR > 1 { print }' CHANGELOG.md >> "$RUNNER_TEMP/release-notes.md"
           gh release create "$BILI_TAG" "../BiliSwift-$BILI_VERSION.dmg" --verify-tag --title "BiliSwift $BILI_VERSION" --notes-file "$RUNNER_TEMP/release-notes.md"

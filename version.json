@@ -1,8 +1,7 @@
 {
-  "version": "0.7.5",
-  "build": 213,
-  "dmg": "BiliSwift-0.7.5.dmg",
-  "sha256": "ce4f151f2ed746e9deb6dde40bf4db2327545631dd9a506f8f31b0af964a7cb8",
-  "notes": "播放视频时默认阻止系统自动休眠，可在播放设置关闭。",
-  "page": "https://github.com/mycroftxg/BiliSwift/releases/tag/v0.7.5"
+  "version": "0.7.6",
+  "build": 218,
+  "dmg": "BiliSwift-0.7.6.dmg",
+  "notes": "更稳定的画质与音轨切换，新增 AI 字幕，优化弹幕、评论和观看记录。",
+  "page": "https://github.com/mycroftxg/BiliSwift/releases/tag/v0.7.6"
 }

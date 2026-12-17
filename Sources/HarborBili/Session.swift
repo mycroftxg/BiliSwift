@@ -15,8 +15,9 @@ struct SavedCookie: Codable {
 }
 enum CredentialVault {
     static let service = "app.biliswift.mac.session"
-    static var query:[String:Any] { [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:service,kSecAttrAccount as String:"bilibili"] }
-    static func save(_ data:Data) throws {
+    static func query(_ account:String) -> [String:Any] { [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:service,kSecAttrAccount as String:account] }
+    static func save(_ data:Data, account:String="bilibili") throws {
+        let query=query(account)
         let status = SecItemUpdate(query as CFDictionary,[kSecValueData as String:data] as CFDictionary)
         if status == errSecItemNotFound {
             var attributes=query; attributes[kSecValueData as String]=data
@@ -25,11 +26,11 @@ enum CredentialVault {
         }
         guard status == errSecSuccess else { throw BiliError.invalid("无法更新钥匙串凭据") }
     }
-    static func read() -> Data? {
-        var q=query; q[kSecReturnData as String]=true; q[kSecMatchLimit as String]=kSecMatchLimitOne
+    static func read(account:String="bilibili") -> Data? {
+        var q=query(account); q[kSecReturnData as String]=true; q[kSecMatchLimit as String]=kSecMatchLimitOne
         var result:CFTypeRef?; guard SecItemCopyMatching(q as CFDictionary,&result)==errSecSuccess else { return nil }; return result as? Data
     }
-    static func delete() throws { let status=SecItemDelete(query as CFDictionary); guard status==errSecSuccess || status==errSecItemNotFound else { throw BiliError.invalid("无法删除钥匙串凭据") } }
+    static func delete(account:String="bilibili") throws { let status=SecItemDelete(query(account) as CFDictionary); guard status==errSecSuccess || status==errSecItemNotFound else { throw BiliError.invalid("无法删除钥匙串凭据") } }
 }
 @MainActor @Observable final class AccountSession {
     var name = "未登录"
@@ -37,6 +38,8 @@ enum CredentialVault {
     var mid = 0
     var vip = false
     var busy = false
+    var needsLogin = false
+    var reauthenticated = UUID()
     var message:String?
     private var restored=false
     private var generation=UUID()
@@ -49,45 +52,80 @@ enum CredentialVault {
         guard !restored else { return };restored=true
         guard let data=CredentialVault.read(), let saved=try? JSONDecoder().decode([SavedCookie].self,from:data) else { return }
         let cookies=saved.compactMap(\.cookie).filter(Self.trusted)
-        for cookie in cookies { await WKWebsiteDataStore.default().httpCookieStore.setCookie(cookie) }
-        await update(cookies)
+        let ticket=generation
+        do {
+            try await update(cookies, ticket:ticket, persist:false)
+            try await install(cookies, ticket:ticket)
+        } catch { if ticket==generation { message=error.localizedDescription } }
+    }
+    private func install(_ cookies:[HTTPCookie], ticket:UUID) async throws {
+        for cookie in cookies {
+            guard ticket==generation else { throw CancellationError() }
+            await WKWebsiteDataStore.default().httpCookieStore.setCookie(cookie)
+        }
     }
     func completeLogin() async {
+        guard !busy else { return }
         generation=UUID();let ticket=generation
-        busy=true; defer { busy=false }
+        busy=true; defer { if ticket==generation { busy=false } }
         let cookies=await WKWebsiteDataStore.default().httpCookieStore.allCookies().filter(Self.trusted)
-        await update(cookies)
-        guard ticket==generation else { return }
-        guard loggedIn else { message="尚未检测到登录，请在官方页面完成登录后再点击。"; return }
-        do { try CredentialVault.save(JSONEncoder().encode(cookies.map(SavedCookie.init))) }
-        catch { message=error.localizedDescription }
+        do { try await update(cookies, ticket:ticket, persist:true) }
+        catch { if ticket==generation { message=error.localizedDescription } }
     }
-    private func update(_ cookies:[HTTPCookie]) async {
-        let ticket=generation
+    private func update(_ cookies:[HTTPCookie], ticket:UUID, persist:Bool) async throws {
         // API requests target api.bilibili.com; do not forward cookies scoped only to passport/www.
         let scoped=cookies.filter { c in
             let domain=c.domain.trimmingCharacters(in:CharacterSet(charactersIn:"."))
             return (domain=="bilibili.com" || domain=="api.bilibili.com") && c.path=="/"
         }
-        await BiliAPI.shared.setCookie(scoped.map { "\($0.name)=\($0.value)" }.joined(separator:"; "))
+        let header=scoped.map { "\($0.name)=\($0.value)" }.joined(separator:"; ")
+        let candidate=BiliAPI()
+        await candidate.setCookie(header)
+        let j=try await candidate.request("/x/web-interface/nav")
+        guard ticket==generation else { throw CancellationError() }
+        guard j["isLogin"].bool, j["mid"].int>0 else { throw BiliError.invalid("尚未确认登录，请在官方页面完成登录后重试。") }
+        if persist { try CredentialVault.save(JSONEncoder().encode(cookies.map(SavedCookie.init))) }
+        await BiliAPI.shared.setCookie(header)
+        guard ticket==generation else { throw CancellationError() }
+        if mid > 0 && mid == j["mid"].int { reauthenticated = UUID() }
+        needsLogin = false
+        message=nil
+        name=j["uname"].string;avatar=j["face"].string; mid=j["mid"].int
+        vip=j["vipStatus"].int==1 || j["vip"]["status"].int==1
+    }
+    @discardableResult
+    func refreshAccess() async -> Bool {
+        guard !busy else { return false }
+        let ticket = generation
+        busy = true
+        message = nil
+        defer { busy = false }
         do {
-            let j=try await BiliAPI.shared.request("/x/web-interface/nav")
-            guard ticket==generation else { return }
-            guard j["isLogin"].bool else { name="未登录";mid=0;vip=false; return }
-            name=j["uname"].string;avatar=j["face"].string; mid=j["mid"].int
-            vip=j["vipStatus"].int==1 || j["vip"]["status"].int==1
-        } catch { message=error.localizedDescription }
+            let info = try await BiliAPI.shared.request("/x/web-interface/nav")
+            guard ticket == generation else { return false }
+            guard info["isLogin"].bool, info["mid"].int == mid else {
+                needsLogin = true
+                message = "登录状态已变化，请重新登录。"
+                return false
+            }
+            needsLogin = false
+            vip = info["vipStatus"].int == 1 || info["vip"]["status"].int == 1
+            return true
+        } catch {
+            if ticket == generation { message = "暂时无法刷新权益，请检查网络后重试。" }
+            return false
+        }
     }
     func acceptLoginCookies(_ incoming:[HTTPCookie]) async throws {
+        guard !busy else {throw BiliError.invalid("正在验证账号，请稍后重试。")}
+        busy=true;defer {busy=false}
         generation=UUID();let ticket=generation
         var merged:[String:HTTPCookie]=[:]
         for cookie in incoming.filter(Self.trusted) { merged[cookie.domain+"|"+cookie.path+"|"+cookie.name]=cookie }
         let cookies=Array(merged.values)
         guard cookies.contains(where:{$0.name=="SESSDATA"}) else { throw BiliError.invalid("登录响应未包含完整会话，请重试或使用官方网页登录。") }
-        await update(cookies)
-        guard ticket==generation,loggedIn else { throw BiliError.invalid("登录状态尚未确认，请重试。") }
-        for cookie in cookies { await WKWebsiteDataStore.default().httpCookieStore.setCookie(cookie) }
-        try CredentialVault.save(JSONEncoder().encode(cookies.map(SavedCookie.init)))
+        try await update(cookies,ticket:ticket,persist:true)
+        try await install(cookies,ticket:ticket)
     }
     func logout() async {
         generation=UUID()
@@ -97,7 +135,7 @@ enum CredentialVault {
         let store=WKWebsiteDataStore.default()
         let records=await store.dataRecords(ofTypes:WKWebsiteDataStore.allWebsiteDataTypes())
         await store.removeData(ofTypes:WKWebsiteDataStore.allWebsiteDataTypes(),for:records)
-        mid=0;name="未登录";avatar="";vip=false
+        mid=0;name="未登录";avatar="";vip=false;needsLogin=false;message=nil
     }
 }
 struct OfficialWebPage:NSViewRepresentable {

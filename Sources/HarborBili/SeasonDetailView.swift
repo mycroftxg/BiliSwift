@@ -25,6 +25,10 @@ struct SeasonDetailView:View {
     private var title:String { detail["title"].string.isEmpty ? video.title:detail["title"].string }
     private var episodes:[JSON] { detail["episodes"].array }
     private var heroHeight:CGFloat { viewport.width * 9 / 16 }
+    private var featured: JSON {
+        episodes.first(where: { $0["id"].int == playback.video?.episodeID }) ?? episodes.first ?? .null
+    }
+    private var access: ViewingIssue? { ViewingIssue.episode(featured, season: detail) }
     var body:some View {
         ScrollView {
             VStack(alignment:.leading,spacing:0) {
@@ -51,8 +55,20 @@ struct SeasonDetailView:View {
                                 Text(detail["new_ep"]["desc"].string.isEmpty ? video.author:detail["new_ep"]["desc"].string)
                             }.font(.subheadline).foregroundStyle(.white.opacity(0.8))
                             Text(detail["evaluate"].string).help(detail["evaluate"].string).font(.system(size:14)).lineSpacing(4).lineLimit(heroHeight<450 ? 1:3).frame(maxWidth:textWidth,alignment:.leading).foregroundStyle(.white.opacity(0.8))
+                            if let access {
+                                HStack(spacing: 10) {
+                                    AccessBadge(issue: access, text: access == .membership && account.vip ? "大会员 · 已开通" : nil)
+                                    if !account.loggedIn && access != .region {
+                                        Button("登录核对权益") { login = true }.buttonStyle(.glass)
+                                    } else if access == .membership && !account.vip {
+                                        Link("查看会员权益 ↗", destination: URL(string:"https://account.bilibili.com/big")!)
+                                    } else if access == .purchase || access == .region {
+                                        Link("查看观看条件 ↗", destination: URL(string:"https://www.bilibili.com/bangumi/play/ss\(seasonID)")!)
+                                    }
+                                }.font(.caption)
+                            }
                             HStack(spacing:14) {
-                                Button { if let episode=episodes.first(where:{$0["id"].int==playback.video?.episodeID}) ?? episodes.first { play(episode) } } label:{ Label("播放",systemImage:"play.fill").font(.headline).padding(.horizontal,32).padding(.vertical,12) }.buttonStyle(.glassProminent).buttonBorderShape(.capsule).tint(.white).foregroundStyle(.black).disabled(loading || episodes.isEmpty)
+                                Button { play(featured) } label:{ Label("播放",systemImage:"play.fill").font(.headline).padding(.horizontal,32).padding(.vertical,12) }.buttonStyle(.glassProminent).buttonBorderShape(.capsule).tint(.white).foregroundStyle(.black).disabled(loading || episodes.isEmpty)
                                 Button { follow() } label:{ Label(followed ? "已追番":"追番 / 追剧",systemImage:followed ? "checkmark":"plus") }.buttonStyle(.glass).buttonBorderShape(.capsule).disabled(busy)
                             }
                         }.foregroundStyle(.white).padding(.horizontal,40).padding(.bottom,44)
@@ -69,8 +85,13 @@ struct SeasonDetailView:View {
                                 Button { play(episode) } label:{
                                     VStack(alignment:.leading,spacing:10) {
                                         Thumbnail(source:Video.secure(episode["cover"].string)).clipShape(.rect(cornerRadius:12))
+                                            .overlay(alignment: .topTrailing) {
+                                                if let issue = ViewingIssue.episode(episode, season: detail) {
+                                                    AccessBadge(issue: issue).padding(8)
+                                                }
+                                            }
                                         Text(episode["show_title"].string.isEmpty ? episode["title"].string+" "+episode["long_title"].string:episode["show_title"].string).font(.headline).lineLimit(2).frame(height:40,alignment:.topLeading)
-                                        Text(episode["badge"].string.isEmpty ? "第 \(index+1) 集":episode["badge"].string).font(.caption).foregroundStyle(.secondary)
+                                        Text(ViewingIssue.episode(episode, season: detail) != nil || episode["badge"].string.isEmpty ? "第 \(index+1) 集":episode["badge"].string).font(.caption).foregroundStyle(.secondary)
                                     }
                                 }.buttonStyle(.plain)
                             }
@@ -99,7 +120,7 @@ struct SeasonDetailView:View {
                 heroImage = image
                 heroReady = true
             }
-            .task(id:seasonID) { await load() }
+            .task(id:"\(seasonID)|\(account.mid)|\(account.vip)") { await load() }
             .task(id: "\(selected["id"].int)|\(preferences.values.quality)|\(preferences.values.codec)|\(preferences.values.preferredFormat)|\(preferences.values.lowPowerMode)") {
                 guard selected["id"].int > 0 else { return }
                 let target = Video.episode(selected, seasonID: seasonID, seasonTitle: title)
@@ -111,13 +132,14 @@ struct SeasonDetailView:View {
             .sheet(isPresented:$replying) { ReplyComposer(aid:selected["aid"].int,root:"0",parent:"0",name:"本集").environment(account) }
     }
     private func load() async {
-        presentation.toolbarOverCover=true;loading=true;defer {loading=false}
+        presentation.toolbarOverCover=true;loading=true;failure=nil;defer {if !Task.isCancelled { loading=false }}
         do {
-            detail=try await BiliAPI.shared.season(seasonID)
+            let response=try await BiliAPI.shared.season(seasonID)
+            guard !Task.isCancelled else { return };detail=response
             followed=detail["user_status"]["follow"].int==1
-            selected=episodes.first(where:{$0["id"].int==video.episodeID}) ?? episodes.first ?? .null
+            selected=episodes.first(where:{$0["id"].int == (playback.video?.episodeID ?? video.episodeID)}) ?? episodes.first ?? .null
             if selected["aid"].int>0 { await loadComments(selected) }
-        } catch { heroReady=true;failure=error.localizedDescription }
+        } catch { guard !Task.isCancelled else { return }; heroReady=true;failure=ViewingIssue.resolve(error)?.detail(for:account.viewer) ?? error.localizedDescription }
     }
     private func play(_ episode:JSON) {
         selected=episode

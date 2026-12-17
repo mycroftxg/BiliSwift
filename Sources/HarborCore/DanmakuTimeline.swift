@@ -23,13 +23,19 @@ public struct DanmakuTimeline:Sendable {
         var top=[Double](repeating: -.infinity,count:2),bottom=top
         var activeEnds:[Double]=[],result:[ScheduledDanmaku]=[],maximum=0.0
         let font=CTFontCreateUIFontForLanguage(.emphasizedSystem,CGFloat(fontSize),nil) ?? CTFontCreateWithName("HelveticaNeue-Medium" as CFString,CGFloat(fontSize),nil)
+        var widths=[String:Double]()
         for comment in comments {
             if Task.isCancelled { break }
             activeEnds.removeAll { $0<=comment.time }
             guard activeEnds.count<capacity else { continue }
-            let attributed=NSAttributedString(string:comment.text,attributes:[NSAttributedString.Key(kCTFontAttributeName as String):font])
-            let line=CTLineCreateWithAttributedString(attributed)
-            let textWidth=max(1,ceil(CTLineGetTypographicBounds(line,nil,nil,nil))+16)
+            let textWidth:Double
+            if let cached=widths[comment.text] { textWidth=cached }
+            else {
+                let attributed=NSAttributedString(string:comment.text,attributes:[NSAttributedString.Key(kCTFontAttributeName as String):font])
+                let line=CTLineCreateWithAttributedString(attributed)
+                textWidth=max(1,ceil(CTLineGetTypographicBounds(line,nil,nil,nil))+16)
+                if widths.count<4096 { widths[comment.text]=textWidth }
+            }
             let fixed=comment.mode==4 || comment.mode==5
             let duration=fixed ? 5:(width+textWidth)/speed
             let lane:Int

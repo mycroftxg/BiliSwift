@@ -1,9 +1,13 @@
 import SwiftUI
 import AppKit
+import AVFoundation
 import HarborCore
 
-private enum PlayerPopover:String { case quality,speed,subtitles,episodes,danmaku,info }
+private enum PlayerPopover:String { case quality,speed,subtitles,episodes,danmaku,info,more }
 struct PlayerPanel:View {
+    @Environment(AccountSession.self) private var account
+    @State private var login = false
+    private func requestLogin() { popover = nil; login = true }
     @Environment(PlaybackController.self) private var controller
     @Environment(AppPreferences.self) private var preferences
     @Environment(WindowPresentation.self) private var presentation
@@ -17,6 +21,9 @@ struct PlayerPanel:View {
     @State private var lastInteraction=Date()
     @State private var popover:PlayerPopover?
     @State private var draft=""
+    @State private var draftTicket=UUID()
+    private var draftTarget:String { "\(account.mid)|\(controller.video?.bvid ?? "")|\(controller.video?.roomID ?? 0)|\(controller.cid)" }
+    private var editingText:Bool { NSApp.keyWindow?.firstResponder is NSTextView }
     @State private var sending=false
     @State private var toast:String?
     @State private var toastTask:Task<Void,Never>?
@@ -41,7 +48,7 @@ struct PlayerPanel:View {
                     .frame(width:geometry.size.width,height:geometry.size.height)
                     .clipped()
                 if controller.showDanmaku {
-                    DanmakuOverlay(items:controller.danmaku,seconds:controller.seconds,playing:controller.playing,rate:Double(controller.rate),reduceMotion:reduceMotion,lowPower:preferences.values.lowPowerMode,fontSize:preferences.values.danmakuSize,density:preferences.values.danmakuDensity,speed:preferences.values.danmakuSpeed)
+                    DanmakuOverlay(items:controller.danmaku,revision:controller.danmakuRevision,player:controller.player,seconds:controller.seconds,playing:controller.playing,reduceMotion:reduceMotion,lowPower:preferences.values.lowPowerMode,fontSize:preferences.values.danmakuSize,density:preferences.values.danmakuDensity,speed:preferences.values.danmakuSpeed)
                         .id(controller.cid).opacity(preferences.values.danmakuOpacity).allowsHitTesting(false).accessibilityHidden(true)
                 }
                 if let next=controller.nextEpisode,controller.showNextPreview {
@@ -65,15 +72,13 @@ struct PlayerPanel:View {
                         .padding(.horizontal,40).padding(.bottom,controlsVisible ? 125:26)
                 } }.allowsHitTesting(false)
                 if controller.loading,!controlsVisible { ProgressView().controlSize(.large).tint(.white).frame(width:76,height:76).glassEffect(.regular,in:.circle).overlay { Circle().strokeBorder(.white.opacity(0.08),lineWidth:1) } }
-                if let error=controller.error {
-                    VStack(spacing:14) {
-                        Image(systemName:"exclamationmark.triangle").font(.largeTitle)
-                        Text("暂时无法播放").font(.title2.bold())
-                        Text(error).font(.callout).multilineTextAlignment(.center).frame(maxWidth:420)
-                        HStack { Button("返回详情",action:onBack);Button("重新播放") { retry() } }.buttonStyle(.glass)
-                    }.foregroundStyle(.white).padding(30).glassEffect(.regular,in:.rect(cornerRadius:24))
-                }
-                if controlsVisible {
+                if let error = controller.error {
+                    ViewingNotice(issue: controller.viewingIssue, fallback: error, video: controller.video,
+                                  login: requestLogin, retry: retry, back: onBack)
+                } else if controller.manifest?.preview == true && controller.ended {
+                    ViewingNotice(issue: .preview, fallback: "", video: controller.video,
+                                  login: requestLogin, retry: retry, back: onBack)
+                } else if controlsVisible {
                     controls(size:geometry.size)
                         .foregroundStyle(.white)
                         .transition(reduceMotion ? .identity:.opacity)
@@ -82,7 +87,7 @@ struct PlayerPanel:View {
             .frame(width:geometry.size.width,height:geometry.size.height)
             .clipped()
             .overlay(alignment:.bottomLeading) {
-                if let toast {
+                if let toast = controller.switchStatus ?? toast {
                     Text(toast)
                         .font(.system(size:13,weight:.medium))
                         .foregroundStyle(.white)
@@ -108,9 +113,9 @@ struct PlayerPanel:View {
                 .onHover { inside in if !inside { hideControls() } }
                 .simultaneousGesture(TapGesture().onEnded { reveal() })
                 .focusable().focused($focused).focusEffectDisabled()
-                .onKeyPress(.space) { controller.toggle();reveal();return .handled }
-                .onKeyPress(.leftArrow) { controller.seek(controller.seconds-10);reveal();return .handled }
-                .onKeyPress(.rightArrow) { controller.seek(controller.seconds+10);reveal();return .handled }
+                .onKeyPress(.space) { guard !editingText else {return .ignored};controller.toggle();reveal();return .handled }
+                .onKeyPress(.leftArrow) { guard !editingText else {return .ignored};controller.seek(controller.seconds-10);reveal();return .handled }
+                .onKeyPress(.rightArrow) { guard !editingText else {return .ignored};controller.seek(controller.seconds+10);reveal();return .handled }
                 .onExitCommand { if presentation.fullScreen { presentation.exitFullScreen() } else { onBack() } }
         }
         .modifier(PlayerSizing(immersive:immersive))
@@ -123,7 +128,7 @@ struct PlayerPanel:View {
                     if !controller.playing,!controlsVisible { controlsVisible=true }
                 }
             }
-            .task(id:controller.video?.bvid) {
+            .task(id:"\(controller.video?.bvid ?? "")|\(account.mid)") {
                 resetLikePress()
                 liked=false
                 let revision = likeRevision
@@ -131,9 +136,13 @@ struct PlayerPanel:View {
                     do {let value=try await BiliAPI.shared.request("/x/web-interface/archive/has/like",["bvid":video.bvid]);if !Task.isCancelled, controller.video?.bvid == video.bvid, likeRevision == revision { liked = value.int == 1 }} catch {}
                 }
             }
+            .onChange(of:draftTarget) { _,_ in
+                draftTicket=UUID();draft="";sending=false
+            }
             .onChange(of: likePointerDown) { _, down in
                 if !down { resetLikePress() }
             }
+            .sheet(isPresented:$login) { LoginSheet().environment(account) }
             .onDisappear { resetLikePress() }
             .onChange(of:preferences.values.danmaku) { _,value in controller.showDanmaku=value }
     }
@@ -146,6 +155,9 @@ struct PlayerPanel:View {
                         roundButton("收起播放器，继续播放",symbol:"chevron.down",size:36,action:onMinimize)
                     } else {
                         backButton
+                    }
+                    if controller.manifest?.preview == true {
+                        AccessBadge(issue: .preview, text: "试看")
                     }
                     Spacer()
                     if controller.video?.roomID == nil {
@@ -182,8 +194,9 @@ struct PlayerPanel:View {
                 let titleSize = min(23,max(14,size.width/60))
                 VStack(alignment:.leading,spacing:12) {
                     HStack(alignment:.bottom,spacing:12) {
-                        titleBlock(compact:compact,titleSize:titleSize)
-                        controlButtons(compact:compact,tight:tight)
+                        if !tight { titleBlock(compact:compact,titleSize:titleSize) }
+                        else { Spacer(minLength:0) }
+                        controlButtons(tight:tight)
                             .fixedSize(horizontal:true,vertical:false)
                             .layoutPriority(1)
                     }
@@ -224,27 +237,40 @@ struct PlayerPanel:View {
         .shadow(color:.black.opacity(0.9),radius:3,y:1)
     }
 
-    @ViewBuilder
-    private func controlButtons(compact:Bool,tight:Bool)->some View {
-        GlassEffectContainer(spacing:6) {
-            HStack(spacing:compact ? 5:8) {
-                if controller.video?.roomID != nil {
-                    iconButton(controller.commentsOpen ? "bubble.left.and.bubble.right.fill":"bubble.left.and.bubble.right",label:controller.commentsOpen ? "隐藏实时评论区":"显示实时评论区",compact:compact) { withAnimation(.snappy(duration:0.25)) { controller.commentsOpen.toggle() } }
-                    iconButton("arrow.clockwise",label:"重新连接直播",compact:compact) { Task { await controller.retryLive() } }
-                } else {
-                    iconButton("text.bubble.fill",label:controller.commentsOpen ? "隐藏评论":"显示评论",compact:compact) { withAnimation(.snappy(duration:0.3)) { controller.commentsOpen.toggle() } }
-                }
-                if !tight { popupButton("弹幕",symbol:"text.bubble",panel:.danmaku,compact:compact) }
-                if controller.video?.roomID==nil {
-                    popupButton("选集",symbol:"list.bullet",panel:.episodes,compact:compact)
-                    if !compact, !tight { popupButton("字幕",symbol:"captions.bubble",panel:.subtitles,compact:compact) }
-                }
-                if controller.video?.roomID==nil {
-                    popupButton("\(controller.rate.formatted())×",symbol:nil,panel:.speed,compact:compact)
-                }
-                popupButton(qualityButtonTitle,symbol:nil,panel:.quality,dolbyOnly:controller.selectedVideo?.label.contains("杜比视界") == true,compact:compact)
-                if !compact { popupButton("播放信息",symbol:"info.circle",panel:.info) }
-                fullScreenButton(compact:compact)
+    private func controlButtons(tight:Bool) -> some View {
+        PlayerToolbar(live:controller.video?.roomID != nil, comments:controller.commentsOpen,
+                      danmaku:controller.showDanmaku, quality:qualityButtonTitle,
+                      fullScreen:presentation.fullScreen, tight:tight) {
+            reveal()
+            withAnimation(reduceMotion ? nil : .snappy(duration:0.25)) { controller.commentsOpen.toggle() }
+        } toggleDanmaku: {
+            reveal()
+            controller.showDanmaku.toggle()
+            showToast(controller.showDanmaku ? "已显示画面弹幕" : "已隐藏画面弹幕")
+        } openQuality: {
+            reveal(); controller.checkLiveOptions(); popover = .quality
+        } openMore: {
+            reveal(); popover = .more
+        } toggleFullScreen: {
+            reveal()
+            if !immersive { presentation.immersive = true }
+            presentation.toggleFullScreen()
+        }
+        .popover(isPresented:Binding(get:{popover != nil},set:{if !$0 {popover=nil; reveal()}})) {
+            if let panel = popover {
+                VStack(alignment:.leading,spacing:12) {
+                    if panel != .more && panel != .quality {
+                        Button { popover = .more } label: { Label("更多播放选项",systemImage:"chevron.left") }
+                            .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if panel == .quality {
+                        ViewThatFits(in:.vertical) {
+                            popoverContent(panel).fixedSize(horizontal:false,vertical:true)
+                            ScrollView { popoverContent(panel) }
+                        }.frame(maxHeight:460)
+                    } else { popoverContent(panel) }
+                }.padding(18).frame(width:panel == .info || panel == .episodes ? 400:320)
+                    .environment(\.colorScheme,preferences.colorScheme ?? .dark)
             }
         }
     }
@@ -252,101 +278,152 @@ struct PlayerPanel:View {
     private var backButton:some View {
         roundButton(immersive ? "返回视频详情":"停止播放并返回详情",symbol:"chevron.left",size:36,action:onBack)
     }
-    private enum ControlMetrics { static let height:CGFloat=32;static let width:CGFloat=60;static let icon:CGFloat=13;static let font:CGFloat=12 }
-    private func metricWidth(_ compact:Bool)->CGFloat { compact ? 44:ControlMetrics.width }
-    private func metricHeight(_ compact:Bool)->CGFloat { compact ? 30:ControlMetrics.height }
-    private func iconButton(_ symbol:String,label:String,compact:Bool=false,action:@escaping()->Void)->some View {
-        Button { reveal();action() } label:{
-            Image(systemName:symbol).font(.system(size:compact ? 12:ControlMetrics.icon,weight:.semibold))
-                .frame(width:metricWidth(compact),height:metricHeight(compact))
-        }.buttonStyle(.glass).buttonBorderShape(.capsule).help(label).accessibilityLabel(label)
-    }
-    private func fullScreenButton(compact:Bool=false)->some View {
-        Button {
-            reveal();if !immersive {presentation.immersive=true};presentation.toggleFullScreen()
-        } label:{ Image(systemName:presentation.fullScreen ? "arrow.down.right.and.arrow.up.left":"arrow.up.left.and.arrow.down.right")
-            .font(.system(size:compact ? 12:ControlMetrics.icon,weight:.semibold)).frame(width:metricWidth(compact),height:metricHeight(compact)) }
-            .buttonStyle(.glass).buttonBorderShape(.capsule)
-            .help(presentation.fullScreen ? "退出全屏":"全屏播放").accessibilityLabel(presentation.fullScreen ? "退出全屏":"全屏播放")
-    }
     private func roundButton(_ title:String,symbol:String,size:CGFloat,action:@escaping()->Void)->some View {
         Button { reveal();action() } label:{ Image(systemName:symbol).font(.system(size:size>60 ? 30: size>45 ? 23:16,weight:.medium)).frame(width:size,height:size) }
             .buttonStyle(.glass).buttonBorderShape(.circle).help(title).accessibilityLabel(title)
     }
-    private func popupButton(_ title:String,symbol:String?,panel:PlayerPopover,dolbyOnly:Bool=false,compact:Bool=false)->some View {
+    private func option(_ title:String, _ symbol:String, _ panel:PlayerPopover, value:String = "") -> some View {
         Button {
-            reveal()
-            if panel == .episodes {
-                guard !fetchingEpisodes else {return};fetchingEpisodes=true
-                let key=controller.video?.bvid
-                Task {
-                    defer{fetchingEpisodes=false}
-                    do{try await controller.ensureEpisodes();episodeFailure=nil}catch is CancellationError{return}catch{episodeFailure=error.localizedDescription}
-                    guard controller.video?.bvid==key else{return};popover=panel
-                }
-            } else {popover=panel}
-        } label:{
-            Group {
-                if dolbyOnly { DolbyGlyph().frame(width:20,height:12) }
-                else if panel == .episodes,fetchingEpisodes { ProgressView().controlSize(.mini) }
-                else if let symbol { Image(systemName:symbol).font(.system(size:ControlMetrics.icon,weight:.semibold)) }
-                else { Text(title).font(.system(size:ControlMetrics.font,weight:.semibold)).lineLimit(1).minimumScaleFactor(0.72) }
-            }
-            .frame(width:metricWidth(compact),height:metricHeight(compact))
-            .layoutPriority(symbol == nil ? 1:0)
-        }.buttonStyle(.glass).buttonBorderShape(.capsule).help(title).accessibilityLabel(title)
-            .popover(isPresented:Binding(get:{popover==panel},set:{if !$0 {popover=nil;reveal()}})) {
-                popoverContent(panel).padding(18).frame(width:panel == .info ? 400:panel == .episodes ? 400:panel == .danmaku ? 340:270)
-                    .environment(\.colorScheme,preferences.colorScheme ?? .dark)
-            }
+            popover = panel
+        } label: {
+            HStack(spacing:10) {
+                Image(systemName:symbol).frame(width:20).foregroundStyle(.secondary)
+                Text(title)
+                Spacer()
+                Text(value).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Image(systemName:"chevron.right").font(.caption2.bold()).foregroundStyle(.tertiary)
+            }.frame(height:32).contentShape(.rect)
+        }.buttonStyle(.plain)
     }
+
     @ViewBuilder private func popoverContent(_ panel:PlayerPopover)->some View {
         @Bindable var prefs=preferences
         switch panel {
+        case .more:
+            VStack(alignment:.leading,spacing:6) {
+                Text("播放选项").font(.headline).padding(.bottom,4)
+                if controller.video?.roomID == nil {
+                    option("播放速度","speedometer",.speed,value:"\(controller.rate.formatted())×")
+                    option("字幕","captions.bubble",.subtitles,value:controller.subtitleChoices.first { $0.id == controller.subtitleID }?.title ?? "关闭")
+                    if controller.episodes.count != 1 { option("选集","list.bullet",.episodes) }
+                } else {
+                    Button { popover=nil; Task { await controller.retryLive() } } label: {
+                        Label("重新连接直播",systemImage:"arrow.clockwise").frame(height:32)
+                    }.buttonStyle(.plain)
+                }
+                option("弹幕设置与发送","text.alignleft",.danmaku,value:controller.showDanmaku ? "显示":"隐藏")
+                Divider()
+                option("播放信息","info.circle",.info)
+            }
         case .quality:
             VStack(alignment:.leading,spacing:12) {
+                HStack {
+                    Label(account.viewer.title, systemImage: account.vip ? "crown.fill" : "person.crop.circle")
+                        .font(.caption.bold()).foregroundStyle(account.vip ? Color.pink : Color.secondary)
+                    Spacer()
+                    if !account.loggedIn { Button("登录查看可用画质", action: requestLogin).buttonStyle(.glassProminent).controlSize(.small) }
+                }
+                if controller.manifest?.preview == true {
+                    AccessBadge(issue: .preview)
+                    Text(ViewingIssue.preview.detail(for: account.viewer)).font(.caption).foregroundStyle(.secondary)
+                }
                 if controller.video?.roomID != nil {
                     Text("直播画质").font(.headline)
                     ForEach(controller.liveQualities) { quality in
                         choice(quality.label,selected:controller.liveQuality==quality.id) { Task { await controller.chooseLiveQuality(quality.id) };popover=nil }
                     }
-                    if controller.liveQualities.isEmpty { Text("该直播间暂未返回可选清晰度。").font(.caption).foregroundStyle(.secondary) }
-                    Text("直播清晰度取决于主播推流与账号权限；切换会重新连接直播流。").font(.caption).foregroundStyle(.secondary)
+                    if controller.checkingLiveQualities {
+                        HStack { ProgressView().controlSize(.mini); Text("正在检查其他线路…") }.font(.caption)
+                    } else {
+                        Text(controller.liveQualities.count > 1 ? "切换画质时会短暂重连。" : "当前仅有一条可用画质线路。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 } else {
                     Text("画质").font(.headline)
                     ForEach(controller.qualityOptions) { track in
                         choice(qualityMenuTitle(track.label),selected:controller.selectedVideo?.quality==track.quality,dolby:track.label.contains("杜比")) { Task { await controller.choose(video:track) };popover=nil }
-                            .disabled([125,126].contains(track.quality) && !controller.hdrEligible)
+
+                    }
+                    if controller.qualityOptions.isEmpty { Text("暂无可切换的画质").foregroundStyle(.secondary) }
+                    QualityAccessList {
+                        popover = nil
+                        Task {
+                            if await account.refreshAccess() { controller.reloadForAccount() }
+                            else { showToast(account.message ?? "暂时无法刷新权益") }
+                        }
                     }
                     Divider();Text("音轨").font(.headline)
                     ForEach(controller.audioChoices) { track in
-                        choice(track.label,selected:controller.selectedAudio?.id==track.id,dolby:track.label.contains("杜比")) { Task { await controller.choose(audio:track) };popover=nil }
+                        choice(controller.sourceName(track),selected:controller.selectedAudio?.id==track.id,dolby:track.label.contains("杜比")) { Task { await controller.choose(audio:track) };popover=nil }
                     }
-                    Text("高级格式的实际输出请查看播放信息。").font(.caption).foregroundStyle(.secondary)
+                    Text("仅列出当前片源提供的音轨。实际输出取决于设备和系统。").font(.caption).foregroundStyle(.secondary)
                 }
             }
         case .speed:
             VStack(alignment:.leading,spacing:12) { Text("播放速度").font(.headline);ForEach([Float(0.5),0.75,1,1.25,1.5,2],id:\.self) { value in choice("\(value.formatted())×",selected:controller.rate==value) { controller.setRate(value);popover=nil } } }
         case .subtitles:
             VStack(alignment:.leading,spacing:12) {
-                Text("字幕").font(.headline);choice("关闭",selected:controller.subtitleID.isEmpty) { Task { await controller.chooseSubtitle("") };popover=nil }
-                ForEach(controller.subtitleChoices.indices,id:\.self) { index in let entry=controller.subtitleChoices[index];choice(entry["lan_doc"].string,selected:controller.subtitleID==entry["id"].string) { Task { await controller.chooseSubtitle(entry["id"].string) };popover=nil } }
-                if controller.subtitleChoices.isEmpty { Text("此片源暂无可用字幕").font(.caption).foregroundStyle(.secondary) }
+                HStack {
+                    Text("字幕").font(.headline)
+                    Spacer()
+                    Button("刷新") { controller.reloadSubtitles() }.font(.caption)
+                }
+                Toggle("播放时自动加载字幕", isOn: $prefs.values.autoSubtitles)
+                    .onChange(of: prefs.values.autoSubtitles) { _, enabled in
+                        if enabled, let first = controller.subtitleChoices.first { controller.chooseSubtitle(first) }
+                    }
+                if !controller.subtitleStatus.isEmpty {
+                    Text(controller.subtitleStatus).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                }
+                if controller.subtitleLoginRequired {
+                    Button(account.loggedIn ? "重新登录" : "登录查看字幕", action: requestLogin).buttonStyle(.glassProminent)
+                }
+                if !controller.subtitleChoices.isEmpty {
+                    choice("关闭本次字幕", selected:controller.subtitleID.isEmpty) { controller.chooseSubtitle(nil) }
+                    ScrollView {
+                        VStack(spacing:12) {
+                            ForEach(controller.subtitleChoices) { track in
+                                choice(track.title, selected: controller.subtitleID == track.id) {
+                                    controller.chooseSubtitle(track)
+                                }
+                            }
+                        }
+                    }.frame(height:min(240, CGFloat(controller.subtitleChoices.count) * 34))
+                }
             }
         case .episodes:
             VStack(alignment:.leading,spacing:8) {
-                EpisodePicker(episodes:controller.episodes,currentIndex:controller.currentEpisodeIndex) { episode in
-                    playEpisode(episode);popover=nil
-                }
+                if fetchingEpisodes { ProgressView("正在获取选集…") }
+                else if controller.episodes.count > 1 {
+                    EpisodePicker(episodes:controller.episodes,currentIndex:controller.currentEpisodeIndex) { episode in
+                        playEpisode(episode);popover=nil
+                    }
+                } else if episodeFailure == nil { Text("当前视频没有其他分集").foregroundStyle(.secondary) }
                 if let episodeFailure { Text(episodeFailure).font(.caption).foregroundStyle(.secondary).padding(.horizontal,14).padding(.bottom,10) }
+            }.task(id:controller.video?.bvid) {
+                fetchingEpisodes=true; episodeFailure=nil
+                defer { fetchingEpisodes=false }
+                do { try await controller.ensureEpisodes() }
+                catch { if !Task.isCancelled { episodeFailure=error.localizedDescription } }
             }
         case .danmaku:
             VStack(alignment:.leading,spacing:14) {
-                Text("弹幕").font(.headline)
-                Toggle("显示弹幕",isOn:Binding(get:{controller.showDanmaku},set:{controller.showDanmaku=$0;prefs.values.danmaku=$0}))
+                Text("画面弹幕").font(.headline)
+                Toggle("本次播放显示弹幕",isOn:Binding(get:{controller.showDanmaku},set:{controller.showDanmaku=$0}))
+                if controller.video?.roomID == nil {
+                    HStack {
+                        Text(controller.danmakuStatus).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("重新加载") { controller.reloadDanmaku() }
+                    }.font(.caption)
+                }
                 LabeledContent("不透明度") { Slider(value:$prefs.values.danmakuOpacity,in:0.2...1).frame(width:140) }
+                if !account.loggedIn {
+                    Button("登录后发送弹幕", action: requestLogin).buttonStyle(.glassProminent)
+                } else {
                 TextField("发送一条弹幕",text:$draft).textFieldStyle(.roundedBorder)
                 HStack { Spacer();Button("发送") { sendDanmaku() }.buttonStyle(.glassProminent).disabled(sending || draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty) }
+                }
             }
         case .info: PlaybackInfo()
         }
@@ -447,6 +524,7 @@ struct PlayerPanel:View {
 
     private func submitLike(triple: Bool) {
         guard !liking, let video = controller.video, video.roomID == nil else { return }
+        guard account.loggedIn else { requestLogin(); return }
         let wasLiked = liked
         likeRevision = UUID()
         liking = true
@@ -511,6 +589,8 @@ struct PlayerPanel:View {
     }
     private func sendDanmaku() {
         guard !sending, let video = controller.video else { return }
+        guard account.loggedIn else { requestLogin(); return }
+        let ticket=draftTicket
         let submittedDraft = draft
         let text = submittedDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
@@ -519,7 +599,8 @@ struct PlayerPanel:View {
         let cid = controller.cid
         let progress = Int(controller.seconds * 1000)
         Task {
-            defer { sending = false }
+            guard ticket==draftTicket else {return}
+            defer { if ticket==draftTicket {sending=false} }
             do {
                 if let roomID = video.roomID {
                     try await BiliAPI.shared.sendLiveDanmaku(roomID: roomID, text: text)
@@ -530,47 +611,64 @@ struct PlayerPanel:View {
                         "rnd": String(Int(Date().timeIntervalSince1970 * 1_000_000))
                     ], post: true)
                 }
+                guard ticket==draftTicket else {return}
                 if draft == submittedDraft { draft = "" }
                 showToast("弹幕已发送")
             } catch {
+                guard ticket==draftTicket else {return}
                 showToast("发送失败：\(error.localizedDescription)")
             }
         }
     }
 }
 struct PlaybackInfo:View {
+    @State private var decoded=""
+    @State private var outputRate:Int?
     @Environment(PlaybackController.self) private var p
     var body:some View {
         VStack(alignment:.leading,spacing:12) {
             Text("播放状态").font(.title2.bold())
             LabeledContent("系统状态",value:p.outputStatus)
             LabeledContent("观看进度",value:p.syncStatus)
-            LabeledContent("视频片源",value:p.selectedVideo?.label ?? "—")
+            LabeledContent("视频片源",value:p.selectedVideo.map { p.sourceName($0) } ?? "—")
             LabeledContent("视频编码",value:p.selectedVideo?.codec ?? "—")
-            LabeledContent("音频片源",value:p.selectedAudio?.label ?? "—")
+            LabeledContent("音频片源",value:p.selectedAudio.map { p.sourceName($0) } ?? "—")
             LabeledContent("音频编码",value:p.selectedAudio?.codec ?? "—")
             LabeledContent("系统 HDR 能力",value:p.hdrEligible ? "具备播放条件":"未报告可用链路")
             Divider()
             Text("具备 HDR 条件或系统解码成功，不代表已确认当前屏幕的 HDR／杜比视界输出。Hi-Res 与杜比全景声的实际输出也需要设备验证。")
                 .font(.caption).foregroundStyle(.secondary)
-            Text("高级能力：待真实片源与输出设备验收").font(.caption.bold())
+            if let rate=outputRate { LabeledContent("默认音频设备",value:"\(rate) Hz") }
+            if !decoded.isEmpty { LabeledContent("系统音轨",value:decoded) }
         }.textSelection(.enabled)
+        .task(id:p.selectedAudio?.url) {
+            decoded=""
+            if let track=p.player.currentItem?.tracks.compactMap({$0.assetTrack}).first(where:{$0.mediaType == .audio}),
+               let desc=try? await track.load(.formatDescriptions).first,
+               let format=CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee,!Task.isCancelled {
+                decoded="\(Int(format.mSampleRate)) Hz · \(format.mChannelsPerFrame) 声道"
+            }
+            while !Task.isCancelled {
+                outputRate=AudioDeviceInfo.rate()
+                try? await Task.sleep(for:.seconds(2))
+            }
+        }
     }
 }
 struct DanmakuOverlay:View {
-    let items:[Danmaku],seconds:Double,playing:Bool,rate:Double,reduceMotion:Bool
+    let items:[Danmaku],revision:Int,player:AVPlayer,seconds:Double,playing:Bool,reduceMotion:Bool
     var lowPower:Bool=false
     var fontSize:Double=17
     var density:Int=24
     var speed:Double=1
-    @State private var sampledAt=Date()
     @State private var schedule:DanmakuTimeline?
     var body:some View {
         GeometryReader { geometry in
             let lineHeight=fontSize+10
             let laneCount=max(1,min(12,Int(max(1,min(geometry.size.height*0.48,geometry.size.height-220))/lineHeight)))
-            TimelineView(.animation(minimumInterval:reduceMotion ? 0.5:((lowPower || ProcessInfo.processInfo.isLowPowerModeEnabled) ? 1.0/30.0:1.0/60.0),paused:!playing)) { tick in
-                let time=seconds+(playing ? max(0,min(0.4,tick.date.timeIntervalSince(sampledAt)))*rate:0)
+            TimelineView(.animation(minimumInterval:reduceMotion ? 0.5:((lowPower || ProcessInfo.processInfo.isLowPowerModeEnabled) ? 1.0/30.0:1.0/60.0),paused:!playing)) { _ in
+                let current = player.currentTime().seconds
+                let time = playing && current.isFinite ? current : seconds
                 Canvas(rendersAsynchronously:true) { context,size in
                     for entry in schedule?.active(at:time) ?? [] {
                         let color=entry.item.color
@@ -584,14 +682,16 @@ struct DanmakuOverlay:View {
                     }
                 }
             }.clipped()
-                .task(id:"\(Int(geometry.size.width))|\(laneCount)|\(fontSize)|\(density)|\(speed)|\(reduceMotion)|\(items.count)|\(items.last?.id ?? -1)") {
-                    let comments=reduceMotion ? items.map {Danmaku(id:$0.id,time:$0.time,text:$0.text,mode:$0.mode==4 ? 4:5,color:$0.color)}:items
-                    let width=geometry.size.width,size=fontSize,capacity=density,multiplier=speed
-                    let build=Task.detached(priority:.userInitiated) {DanmakuTimeline(comments:comments,viewport:width,fontSize:size,density:capacity,lanes:laneCount,speedMultiplier:multiplier)}
+                .task(id:"\(Int(geometry.size.width))|\(laneCount)|\(fontSize)|\(density)|\(speed)|\(reduceMotion)|\(revision)") {
+                    if schedule != nil { do {try await Task.sleep(for:.milliseconds(90))} catch {return} }
+                    let build=Task.detached(priority:.userInitiated) { [items, reduceMotion, width = geometry.size.width, fontSize, density, speed] in
+                        let comments=reduceMotion ? items.map {Danmaku(id:$0.id,time:$0.time,text:$0.text,mode:$0.mode==4 ? 4:5,color:$0.color)}:items
+                        return DanmakuTimeline(comments:comments,viewport:width,fontSize:fontSize,density:density,lanes:laneCount,speedMultiplier:speed)
+                    }
                     let timeline=await withTaskCancellationHandler(operation:{await build.value},onCancel:{build.cancel()})
                     guard !Task.isCancelled else {return};schedule=timeline
                 }
-        }.clipped().onChange(of:seconds) {_,_ in sampledAt=Date()}
+        }.clipped()
     }
 }
 
@@ -741,6 +841,10 @@ struct CommentSidebar: View {
         .foregroundStyle(.white)
         .modifier(PlayerCommentSurface())
         .padding(.vertical, 8).padding(.trailing, 8)
+        .onChange(of:"\(aid)|\(bvid)|\(account.mid)") { _,_ in draft="";sendError=nil }
+        .onReceive(NotificationCenter.default.publisher(for:CommentStore.changed)) { event in
+            if event.object as? Int == store.aid {Task {await store.start(aid:aid,bvid:bvid,order:order)}}
+        }
         .task(id: "\(aid)|\(bvid)|\(order)|\(account.mid)") {
             await store.start(aid: aid, bvid: bvid, order: order)
         }
@@ -756,9 +860,11 @@ struct CommentSidebar: View {
         sendError = nil
         defer { sending = false }
         do {
-            _ = try await BiliAPI.shared.postVideoComment(aid: store.aid, text: text)
+            let target=store.aid
+            _ = try await BiliAPI.shared.postVideoComment(aid: target, text: text)
+            guard store.aid==target else {return}
             if draft.trimmingCharacters(in: .whitespacesAndNewlines) == text { draft = "" }
-            await store.start(aid: aid, bvid: bvid, order: order)
+            NotificationCenter.default.post(name:CommentStore.changed,object:target)
         } catch {
             sendError = error.localizedDescription
         }
@@ -786,6 +892,8 @@ extension JSON {
 }
 
 struct PlayerCommentRow:View {
+    @Environment(AccountSession.self) private var account
+    @State private var login = false
     let comment:JSON
     let replies:[JSON]
     let loading:Bool
@@ -829,7 +937,7 @@ struct PlayerCommentRow:View {
                         .help(liked ? "取消点赞":"点赞")
                         .accessibilityLabel(liked ? "取消点赞":"点赞")
 
-                        Button { withAnimation(.snappy(duration:0.2)) { showReply.toggle() } } label:{
+                        Button { if account.loggedIn { withAnimation(.snappy(duration:0.2)) { showReply.toggle() } } else { login = true } } label:{
                             Label(rcount>0 ? "\(rcount)" : "回复",systemImage:"bubble.right")
                                 .foregroundStyle(showReply ? Color.cyan : Color.white.opacity(0.55))
                         }
@@ -864,10 +972,11 @@ struct PlayerCommentRow:View {
                     .buttonStyle(.plain).font(.caption.weight(.medium)).foregroundStyle(.cyan).padding(.leading,44)
                     .disabled(loading)
             }
-        }
+        }.sheet(isPresented:$login) { LoginSheet().environment(account) }
     }
 
     private func toggleLike() async {
+        guard account.loggedIn else { login = true; return }
         guard !busy,rpid>0 else { return }
         busy=true;defer { busy=false }
         let target = !liked
@@ -905,6 +1014,8 @@ struct PlayerCommentRow:View {
 
 /// 楼中楼回复：同样支持点赞与继续回复（root 用楼层根评论，parent 用当前回复）。
 struct PlayerReplyRow:View {
+    @Environment(AccountSession.self) private var account
+    @State private var login = false
     let reply:JSON
     let rootRpid:Int
     let aid:Int
@@ -940,7 +1051,7 @@ struct PlayerReplyRow:View {
                         Label("\(likeCount)",systemImage:liked ? "hand.thumbsup.fill":"hand.thumbsup")
                             .foregroundStyle(liked ? Color.pink : Color.white.opacity(0.5))
                     }.buttonStyle(.plain).disabled(busy).accessibilityLabel(liked ? "取消点赞":"点赞")
-                    Button { withAnimation(.snappy(duration:0.2)) { showReply.toggle() } } label:{
+                    Button { if account.loggedIn { withAnimation(.snappy(duration:0.2)) { showReply.toggle() } } else { login = true } } label:{
                         Label("回复",systemImage:"bubble.right").foregroundStyle(showReply ? Color.cyan : Color.white.opacity(0.5))
                     }.buttonStyle(.plain).accessibilityLabel("回复这条回复")
                 }.font(.caption2)
@@ -958,10 +1069,11 @@ struct PlayerReplyRow:View {
                     }
                 }
             }
-        }.padding(.leading,44)
+        }.padding(.leading,44).sheet(isPresented:$login) { LoginSheet().environment(account) }
     }
 
     private func toggleLike() async {
+        guard account.loggedIn else { login = true; return }
         guard !busy,rpid>0 else { return }
         busy=true;defer { busy=false }
         let target = !liked
@@ -1027,7 +1139,12 @@ struct EpisodePicker:View {
                                         .font(.caption2.weight(.bold))
                                         .frame(width:38,height:24)
                                         .background(current ? AnyShapeStyle(.tint.opacity(0.25)):AnyShapeStyle(.white.opacity(0.08)),in:.rect(cornerRadius:6))
-                                    Text(episode.title).font(.callout).lineLimit(2)
+                                    VStack(alignment:.leading, spacing:3) {
+                                        Text(episode.title).font(.callout).lineLimit(2)
+                                        if let badge = episode.video?.accessBadge {
+                                            Text(badge).font(.caption2.bold()).foregroundStyle(.secondary)
+                                        }
+                                    }
                                         .frame(width:190,alignment:.leading)
                                         .fixedSize(horizontal:false,vertical:true)
                                         .foregroundStyle(current ? Color.primary:Color.secondary)

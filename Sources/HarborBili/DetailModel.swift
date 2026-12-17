@@ -15,7 +15,7 @@ import HarborCore
         detail["ugc_season"]["sections"].array.flatMap { $0["episodes"].array }.enumerated().compactMap { CollectionEpisode($0.element,index:$0.offset) }
     }
     func load(_ video:Video) async {
-        loading=true;defer { loading=false }
+        loading=true;error=nil;defer { loading=false }
         do { detail=try await BiliAPI.shared.detail(video.bvid) } catch { self.error=error.localizedDescription;return }
         loading=false
         async let relatedRequest=BiliAPI.shared.related(video.bvid)

@@ -2,11 +2,12 @@ import Foundation
 import CryptoKit
 
 public enum JSON: Codable, Sendable {
-    case object([String: JSON]), array([JSON]), string(String), number(Double), bool(Bool), null
+    case object([String: JSON]), array([JSON]), string(String), number(Double), integer(Int64), bool(Bool), null
     public init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
         if c.decodeNil() { self = .null }
         else if let v = try? c.decode(Bool.self) { self = .bool(v) }
+        else if let v = try? c.decode(Int64.self), !(-9007199254740991...9007199254740991).contains(v) { self = .integer(v) }
         else if let v = try? c.decode(Double.self) { self = .number(v) }
         else if let v = try? c.decode(String.self) { self = .string(v) }
         else if let v = try? c.decode([JSON].self) { self = .array(v) }
@@ -18,15 +19,20 @@ public enum JSON: Codable, Sendable {
         case .object(let v): try c.encode(v)
         case .array(let v): try c.encode(v)
         case .string(let v): try c.encode(v)
+        case .integer(let v): try c.encode(v)
         case .number(let v): try c.encode(v)
         case .bool(let v): try c.encode(v)
         case .null: try c.encodeNil()
         }
     }
     public subscript(_ key: String) -> JSON { if case .object(let v) = self { return v[key] ?? .null }; return .null }
-    public var string: String { switch self { case .string(let v): return v; case .number(let v): return String(Int64(v)); default: return "" } }
-    public var int: Int { Int(double) }
-    public var double: Double { switch self { case .number(let v): return v; case .string(let v): return Double(v) ?? 0; default: return 0 } }
+    public var string: String { switch self { case .string(let v): return v; case .integer(let v): return String(v); case .number(let v): return Int64(exactly:v).map { String($0) } ?? String(v); default: return "" } }
+    public var int: Int { switch self {
+        case .integer(let n): return Int(exactly:n) ?? 0
+        case .string(let v): return Int(v) ?? 0
+        default: return Int(exactly:double.rounded(.towardZero)) ?? 0
+        } }
+    public var double: Double { switch self { case .integer(let n): return Double(n); case .number(let v): return v; case .string(let v): return Double(v) ?? 0; default: return 0 } }
     public var bool: Bool { if case .bool(let v) = self { return v }; return int != 0 }
     public var array: [JSON] { if case .array(let v) = self { return v }; return [] }
 }
@@ -35,7 +41,9 @@ public enum BiliError: LocalizedError, Sendable {
     case server(Int, String), http(Int), invalid(String), loginRequired
     public var errorDescription: String? {
         switch self {
-        case .http(let status): return [403,412].contains(status) ? "服务要求完成官方验证（HTTP \(status)）":"接口暂时不可用（HTTP \(status)）"
+        case .http(let status): return [403,412].contains(status) ? "访问暂时受限，请稍后重试（HTTP \(status)）":"接口暂时不可用（HTTP \(status)）"
+        case .server(-101, _): return "请登录哔哩哔哩后重试。已登录的账号可能需要重新验证。"
+        case .server(-352, _): return "请在哔哩哔哩完成安全验证后重试。"
         case .server(let code, let message): return "\(message)（\(code)）"
         case .invalid(let message): return message
         case .loginRequired: return "请先登录哔哩哔哩账号。"
@@ -44,12 +52,15 @@ public enum BiliError: LocalizedError, Sendable {
 }
 public struct Video: Identifiable, Codable, Hashable, Sendable {
     public var id: String { bvid }
+    public var resumeCID: Int?
     public let roomID:Int?
     public let seasonID:Int?
     public let episodeID:Int?
     public let bvid: String, aid: Int, title: String, cover: String, author: String, mid: Int, duration: String, views: Int
     public let hasViewCount: Bool?
+    public private(set) var accessBadge: String? = nil
     public init(_ j: JSON) {
+        accessBadge = j["badge"].string.isEmpty ? nil : j["badge"].string
         roomID=j["room_id"].int>0 ? j["room_id"].int:nil
         seasonID = j["season_id"].int>0 ? j["season_id"].int:nil
         episodeID = j["ep_id"].int>0 ? j["ep_id"].int:nil
@@ -77,6 +88,7 @@ public struct Video: Identifiable, Codable, Hashable, Sendable {
         cover=Self.secure(j["cover"].string.isEmpty ? j["first_ep"]["cover"].string:j["cover"].string)
         author=j["index_show"].string
         duration=j["badge"].string
+        accessBadge = duration.isEmpty ? nil : duration
     }
     public init(room j:JSON) {
         roomID=j["roomid"].int==0 ? j["room_id"].int:j["roomid"].int;seasonID=nil;episodeID=nil
@@ -87,7 +99,7 @@ public struct Video: Identifiable, Codable, Hashable, Sendable {
         duration="直播";views=j["online"].int;hasViewCount=Int(j["online"].string) != nil
     }
     public static func episode(_ j:JSON,seasonID:Int,seasonTitle:String)->Video {
-        .init(.object(["bvid":j["bvid"],"aid":j["aid"],"title":.string(seasonTitle+" · "+(j["show_title"].string.isEmpty ? j["title"].string+" "+j["long_title"].string:j["show_title"].string)),"pic":j["cover"],"author":.string("哔哩哔哩"),"duration":.number(j["duration"].double/1000),"season_id":.number(Double(seasonID)),"ep_id":j["id"]]))
+        .init(.object(["badge":j["badge"],"bvid":j["bvid"],"aid":j["aid"],"title":.string(seasonTitle+" · "+(j["show_title"].string.isEmpty ? j["title"].string+" "+j["long_title"].string:j["show_title"].string)),"pic":j["cover"],"author":.string("哔哩哔哩"),"duration":.number(j["duration"].double/1000),"season_id":.number(Double(seasonID)),"ep_id":j["id"]]))
     }
     public static func secure(_ value: String) -> String {
         if value.isEmpty { return value }
@@ -134,6 +146,7 @@ public struct ByteSpan: Sendable, Equatable {
 public struct MediaTrack: Identifiable, Sendable {
     public let id: String, quality: Int, codec: String, bandwidth: Int, width: Int, height: Int
     public let url: URL, urls: [URL], initialization: ByteSpan, index: ByteSpan
+    public let frameRate:Double?
     public let audio: Bool, label: String
     public init(_ j: JSON, audio: Bool, label: String = "") throws {
         let source = j["baseUrl"].string.isEmpty ? j["base_url"].string : j["baseUrl"].string
@@ -156,6 +169,10 @@ public struct MediaTrack: Identifiable, Sendable {
         let indexText = seg["indexRange"].string.isEmpty ? seg["index_range"].string : seg["indexRange"].string
         self.url = url; initialization = try ByteSpan(initial); index = try ByteSpan(indexText)
         quality = j["id"].int; codec = j["codecs"].string; bandwidth = j["bandwidth"].int
+        let fps=j["frameRate"].string.isEmpty ? j["frame_rate"].string:j["frameRate"].string
+        let parts=fps.components(separatedBy:"/")
+        let rate=(Double(parts[0]) ?? 0)/(parts.count==2 ? Double(parts[1]) ?? 0:1)
+        frameRate = !audio && parts.count<=2 && rate>0 && rate<=240 ? rate:nil
         width = j["width"].int; height = j["height"].int; self.audio = audio
         self.label = label.isEmpty ? Self.qualityName(quality, audio: audio) : label
         id = "\(audio)-\(quality)-\(codec)"
@@ -165,7 +182,7 @@ public struct MediaTrack: Identifiable, Sendable {
         return ["bilivideo.com", "bilivideo.cn", "biliapi.net", "bilibili.com", "akamaized.net", "szbdyd.com"].contains { host == $0 || host.hasSuffix("." + $0) }
     }
     public static func qualityName(_ id: Int, audio: Bool) -> String {
-        if audio { return [30216: "64 kbps", 30232: "132 kbps", 30280: "192 kbps", 30250: "杜比全景声", 30251: "Hi-Res"][id] ?? "音轨 \(id)" }
+        if audio { return [30216: "64 kbps", 30232: "132 kbps", 30280: "192 kbps", 30250: "杜比音频", 30251: "Hi-Res"][id] ?? "音轨 \(id)" }
         return [6:"240P",16:"360P",32:"480P",64:"720P",74:"720P 60",80:"1080P",112:"1080P 高码率",116:"1080P 60",120:"4K",125:"HDR",126:"杜比视界",127:"8K" ][id] ?? "画质 \(id)"
     }
     public var hlsCodec: String {
@@ -180,8 +197,10 @@ public struct MediaTrack: Identifiable, Sendable {
 }
 public struct PlaybackManifest: Sendable {
     public let video: [MediaTrack], audio: [MediaTrack], duration: Double
+    public let missingQualities: [QualityOffer]
+    public let restriction: ViewingIssue?
     public let advertised: [String], preview: Bool, encrypted:Bool
-    public init(_ j: JSON) {
+    public init(_ j: JSON, context: JSON = .null) {
         video = j["dash"]["video"].array.compactMap { try? MediaTrack($0, audio: false) }
         let dash = j["dash"]
         let audioEntries = [dash["audio"], dash["dolby"]["audio"], dash["flac"]["audio"]].flatMap { value -> [JSON] in
@@ -196,9 +215,15 @@ public struct PlaybackManifest: Sendable {
             seen.insert("\($0.quality)|\($0.hlsCodec)").inserted
         }
         duration = j["timelength"].double / 1000
-        advertised = j["support_formats"].array.map { $0["new_description"].string.isEmpty ? $0["display_desc"].string : $0["new_description"].string }
-        encrypted=j["is_drm"].bool || j["drm_tech_type"].int>0
-        preview = j["is_preview"].bool || j["is_preview"].int == 1
+        let formats = j["support_formats"].array.isEmpty ? context["support_formats"].array : j["support_formats"].array
+        var known = Set(video.map(\.quality))
+        missingQualities = formats.compactMap(QualityOffer.init).filter { known.insert($0.id).inserted }.sorted { $0.id > $1.id }
+        let dialog = context["view_info"]["dialog"]
+        restriction = [dialog["title"]["text"], dialog["subtitle"]["text"], dialog["msg"], j["message"]]
+            .compactMap { ViewingIssue.classify($0.string) }.first
+        advertised = formats.map { $0["new_description"].string.isEmpty ? $0["display_desc"].string : $0["new_description"].string }
+        encrypted=context["is_drm"].bool || context["drm_tech_type"].int > 0 || j["is_drm"].bool || j["drm_tech_type"].int>0
+        preview = j["is_preview"].bool || context["is_preview"].bool
     }
 }
 public enum WBI {

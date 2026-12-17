@@ -19,7 +19,7 @@ import HarborCore
                 .onChange(of: preferences.values.preventSleepDuringPlayback, initial: true) { _, enabled in
                     playback.setPreventsSleepDuringPlayback(enabled)
                 }
-                .task { playback.preferences=preferences;await account.restore() }
+                .task { playback.preferences=preferences;await account.restore();library.select(account.mid) }
                 .task {
                     guard !checkedOnLaunch else { return }
                     checkedOnLaunch = true

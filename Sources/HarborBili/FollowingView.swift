@@ -19,7 +19,7 @@ struct FollowingView:View {
                 ScrollView {
                     VStack(alignment:.leading,spacing:20) {
                         Text("我的关注").font(.largeTitle.bold())
-                        if let error { Text(error).font(.callout).foregroundStyle(.red) }
+                        if let error { HStack { Text(error).font(.callout).foregroundStyle(.secondary); Button("重试") { Task { await load() } } } }
                         if loading && people.isEmpty { ProgressView().padding() }
                         LazyVGrid(columns:[GridItem(.adaptive(minimum:230,maximum:320),spacing:18)],alignment:.leading,spacing:18) {
                             ForEach(people) { person in
@@ -36,8 +36,8 @@ struct FollowingView:View {
                                 }.buttonStyle(.plain)
                             }
                         }
-                        AutoLoadFooter(hasMore:more,loading:loading) { await load() }
-                        if !loading,people.isEmpty { ContentUnavailableView("还没有关注任何 UP 主",systemImage:"person.2.slash") }
+                        AutoLoadFooter(hasMore:more && error == nil,loading:loading) { await load() }
+                        if error == nil,!loading,people.isEmpty { ContentUnavailableView("还没有关注任何 UP 主",systemImage:"person.2.slash") }
                     }.padding(32)
                 }
             }
@@ -48,13 +48,13 @@ struct FollowingView:View {
     }
     private func load() async {
         guard account.loggedIn,!loading,more else { return }
-        loading=true;defer { loading=false }
+        error=nil;loading=true;defer { loading=false }
         do {
             let data=try await BiliAPI.shared.followings(account.mid,page:page)
             let list=data["list"].array.map(Creator.init)
             let ids=Set(people.map(\.id))
             people += list.filter { !ids.contains($0.id) }
             more=list.count>=30;page += 1
-        } catch { self.error=error.localizedDescription;more=false }
+        } catch { self.error=error.localizedDescription }
     }
 }

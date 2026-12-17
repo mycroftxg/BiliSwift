@@ -93,7 +93,7 @@ import HarborCore
     let prefs=AppPreferences(defaults:defaults)
     for size in [CGSize(width:1200,height:700),CGSize(width:900,height:850)] {
         let view=PlayerPanel(immersive:true)
-            .environment(PlaybackController()).environment(prefs).environment(WindowPresentation())
+            .environment(PlaybackController()).environment(AccountSession()).environment(prefs).environment(WindowPresentation())
             .frame(width:size.width,height:size.height).background(Color.red)
         let renderer=ImageRenderer(content:view);renderer.scale=1
         let image=try #require(renderer.cgImage)
@@ -279,4 +279,57 @@ import HarborCore
     #expect(controller.player.preventsDisplaySleepDuringVideoPlayback)
     controller.setPreventsSleepDuringPlayback(saved.preventSleepDuringPlayback)
     #expect(!controller.player.preventsDisplaySleepDuringVideoPlayback)
+}
+
+@Test @MainActor func accessPromptsFitCompactPlayback() throws {
+    let account = AccountSession()
+    let player = PlaybackController()
+    let json = try JSONDecoder().decode(JSON.self, from:Data(#"{"support_formats":[{"quality":120,"need_vip":true},{"quality":80,"need_login":true},{"quality":64}]}"#.utf8))
+    player.manifest = PlaybackManifest(json)
+    for viewer in [Viewer.guest, .standard, .vip] {
+        account.mid = viewer == .guest ? 0 : 1
+        account.vip = viewer == .vip
+        #expect(account.viewer == viewer)
+        let view = HStack(spacing: 8) {
+            ViewingNotice(issue:.membership, fallback:"", video:Video(.object(["bvid":.string("BV1")])), login:{},retry:{},back:{})
+                .frame(width:480)
+            VStack(alignment:.leading,spacing:10) { QualityAccessList(refresh:{}) }.padding(12).frame(width:310)
+        }.environment(account).environment(player).environment(\.colorScheme,.dark)
+            .background(Color(white:0.1))
+        let image = try #require(ImageRenderer(content:view).cgImage)
+        #expect(image.height >= 190 && image.height < 420)
+        if let directory = ProcessInfo.processInfo.environment["BILI_TEST_PREVIEWS"] {
+            let data = try #require(NSBitmapImageRep(cgImage:image).representation(using:.png, properties:[:]))
+            try data.write(to:URL(fileURLWithPath:directory).appendingPathComponent(viewer.title + ".png"))
+        }
+    }
+}
+
+@Test @MainActor func toolbarFitsBesideComments() throws {
+    let view = VStack(spacing:20) {
+        ForEach(0..<3) { i in
+            PlayerToolbar(live:i==1, comments:i != 0, danmaku:i != 1, quality:["1080P+","蓝光","4K"][i],
+                          fullScreen:false, tight:i==2, toggleComments:{},toggleDanmaku:{},openQuality:{},openMore:{},toggleFullScreen:{})
+                .fixedSize()
+        }
+    }.padding(20).background(Color(white:0.12)).environment(\.colorScheme,.dark)
+    let image = try #require(ImageRenderer(content:view).cgImage)
+    #expect(image.width < 480)
+    if let directory = ProcessInfo.processInfo.environment["BILI_TEST_PREVIEWS"] {
+        let data = try #require(NSBitmapImageRep(cgImage:image).representation(using:.png, properties:[:]))
+        try data.write(to:URL(fileURLWithPath:directory).appendingPathComponent("播放器工具栏.png"))
+    }
+}
+
+@Test @MainActor func vodMenuOmitsAdvertisedAndUnsupportedFormats() throws {
+    let json = try JSONDecoder().decode(JSON.self, from:Data(#"""
+    {"support_formats":[{"quality":120,"need_vip":true},{"quality":80},{"quality":64}],
+    "dash":{"video":[{"id":64,"codecs":"avc1.640032","baseUrl":"https://cdn.bilivideo.com/v","SegmentBase":{"Initialization":"0-9","indexRange":"10-19"}},
+    {"id":80,"codecs":"unknown","baseUrl":"https://cdn.bilivideo.com/u","SegmentBase":{"Initialization":"0-9","indexRange":"10-19"}}]}}
+    """#.utf8))
+    let player = PlaybackController()
+    player.manifest = PlaybackManifest(json)
+    #expect(player.qualityOptions.map(\.quality) == [64])
+    player.stop()
+    #expect(player.qualityOptions.isEmpty && player.liveQualities.isEmpty)
 }

@@ -2,15 +2,13 @@ import Foundation
 import Compression
 import Network
 import HarborCore
+import OSLog
 
 /// 直播弹幕链路日志（便于定位问题）。
 enum LiveLog {
+    private static let logger=Logger(subsystem:"app.biliswift.mac",category:"LiveChat")
     static func write(_ text:String) {
-        guard let dir=FileManager.default.urls(for:.documentDirectory,in:.userDomainMask).first else { return }
-        let url=dir.appendingPathComponent("harbor-live.log")
-        let line="[\(Date().formatted(date:.omitted,time:.standard))] \(text)\n"
-        if let handle=try? FileHandle(forWritingTo:url) { handle.seekToEndOfFile();handle.write(Data(line.utf8));try? handle.close() }
-        else { try? Data(line.utf8).write(to:url) }
+        logger.debug("\(text, privacy:.private)")
     }
 }
 

@@ -92,6 +92,9 @@ struct DetailView:View {
                 ToolbarItem(placement:.primaryAction) { if !presentation.immersive { ShareLink(item:URL(string:"https://www.bilibili.com/video/\(video.bvid)")!) { Image(systemName:"square.and.arrow.up") } } }
             }
             .task(id:video.bvid) { presentation.toolbarOverCover=true;await model.load(video);if preferences.values.autoPlay,playback.video?.bvid != video.bvid { await playFirst() } }
+            .onChange(of:account.mid) { _,new in
+                if new > 0 { Task { await model.load(video) } }
+            }
             .task(id: preloadRequestID) {
                 guard let episode = preloadEpisode else { return }
                 let target = episode.video ?? video
@@ -168,6 +171,9 @@ struct DetailView:View {
             }
         }
         .frame(maxWidth: 920, alignment: .leading).frame(maxWidth: .infinity, alignment: .leading)
+        .onReceive(NotificationCenter.default.publisher(for:CommentStore.changed)) { event in
+            if event.object as? Int == commentStore.aid {Task {await reloadComments()}}
+        }
         .task(id: "\(video.bvid)|\(commentOrder)|\(account.mid)") { await reloadComments() }
     }
 
@@ -227,7 +233,7 @@ struct DetailView:View {
         if !model.collectionEpisodes.isEmpty {
             return episodes.first { $0.video?.bvid == video.bvid } ?? episodes.first
         }
-        return model.pages.first { $0.cid == playback.cid && playback.video?.bvid == video.bvid } ?? model.pages.first
+        return model.pages.first { $0.cid == playback.cid && playback.video?.bvid == video.bvid } ?? model.pages.first { $0.cid == video.resumeCID } ?? model.pages.first
     }
 
     private var preloadRequestID: String {
@@ -240,7 +246,7 @@ struct DetailView:View {
         if !model.collectionEpisodes.isEmpty,let current=all.first(where:{$0.video?.bvid==video.bvid}) ?? all.first {
             await play(current);return
         }
-        guard let first=model.pages.first(where:{$0.cid==playback.cid && playback.video?.bvid==video.bvid}) ?? model.pages.first else { model.error="此内容未返回可播放分集，请在官方网页检查。";return }
+        guard let first=preloadEpisode else { model.error="此内容未返回可播放分集，请在官方网页检查。";return }
         await play(first)
     }
     private func play(_ episode:Episode) async {
@@ -263,7 +269,7 @@ struct DetailView:View {
         do {
             _ = try await BiliAPI.shared.postVideoComment(aid: commentStore.aid, text: text)
             if comment.trimmingCharacters(in: .whitespacesAndNewlines) == text { comment = "" }
-            await reloadComments()
+            NotificationCenter.default.post(name:CommentStore.changed,object:commentStore.aid)
         } catch {
             commentError = error.localizedDescription
         }

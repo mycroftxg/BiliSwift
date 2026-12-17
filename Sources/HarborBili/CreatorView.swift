@@ -1,12 +1,6 @@
 import SwiftUI
 import HarborCore
 
-func dumpSpaceDebug(_ object:[String:JSON]) {
-    guard let directory=FileManager.default.urls(for:.documentDirectory,in:.userDomainMask).first,
-          let data=try? JSONEncoder().encode(JSON.object(object)) else { return }
-    try? data.write(to:directory.appendingPathComponent("harbor-space-debug.json"))
-}
-
 private enum CreatorTab:String,CaseIterable,Identifiable {
     case home="主页",videos="投稿",dynamic="动态",collections="合集和列表",favorites="收藏",bangumi="追番",cinema="追剧",articles="专栏",audio="音频",following="关注",fans="粉丝",about="关于"
     var id:String {rawValue}
@@ -47,16 +41,14 @@ private enum CreatorTab:String,CaseIterable,Identifiable {
         featured=(try? await masterpieceRequest.array.map {Video($0)}) ?? []
         // 自己的空间：acc/info 没有头图时用 myinfo 补（网页版头图来源），兼容 top_photo_v2。
         if mid==selfMid {
-            var mine:JSON = .null
             if let value=try? await BiliAPI.shared.myInfo() {
-                mine=value
                 if case .object(var map)=profile {
                     for key in ["top_photo","top_photo_v2"] where map[key]?.string.isEmpty != false && !value[key].string.isEmpty { map[key]=value[key] }
                     if map["top_photo"]?.string.isEmpty != false && !value["top_photo_v2"].string.isEmpty { map["top_photo"]=value["top_photo_v2"] }
                     profile = .object(map)
                 }
             }
-            dumpSpaceDebug(["profile":profile,"myinfo":mine,"mid":.number(Double(mid))])
+
         }
     }
     /// 头图：最新投稿优先；没有投稿的账号用收藏夹第一条；不随 tab 切换变化。
@@ -265,7 +257,7 @@ struct CreatorHomeView:View {
     }
     @ViewBuilder private var content:some View {
         if let message {Text(message).font(.callout).foregroundStyle(.secondary)}
-        if let failure=model.failure {ContentUnavailableView {Label("暂时无法读取",systemImage:"lock.rectangle")} description:{Text(failure+"。内容可能未公开，或当前接口访问受限。")} actions:{Button("重试") {Task {await model.load(creator.mid,tab:tab)}};Button("完成官方验证") {verification=true}}.frame(maxWidth:.infinity)}
+        if let failure=model.failure {ContentUnavailableView {Label("暂时无法读取",systemImage:"lock.rectangle")} description:{Text(failure)} actions:{Button("重试") {Task {await model.load(creator.mid,tab:tab)}};if failure.contains("安全验证") { Button("完成官方验证") {verification=true} }}.frame(maxWidth:.infinity)}
         switch tab {
         case .home,.videos:
             if tab == .home {

@@ -3,6 +3,7 @@ import HarborCore
 
 /// 播放器右侧评论栏的数据源：分页加载 + 展开子回复。
 @MainActor @Observable final class CommentStore {
+    static let changed=Notification.Name("BiliSwift.VideoCommentsChanged")
     var comments: [JSON] = []
     var loading = false
     var hasMore = true
@@ -97,7 +98,12 @@ import HarborCore
         loadingReplies.insert(root)
         let ticket = generation
         defer { if generation == ticket { loadingReplies.remove(root) } }
-        guard let data=try? await BiliAPI.shared.replies(aid:aid,root:root) else { return }
+        let data:JSON
+        do { data=try await BiliAPI.shared.replies(aid:aid,root:root) }
+        catch {
+            if generation==ticket && !Task.isCancelled { self.error="回复加载失败，请重新展开重试。" }
+            return
+        }
         guard generation == ticket, !Task.isCancelled else { return }
         let items=data["replies"].array
         withAnimation(.snappy(duration:0.25)) { replies[root]=items }

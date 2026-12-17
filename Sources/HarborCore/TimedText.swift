@@ -6,9 +6,12 @@ public struct Danmaku:Identifiable,Sendable {
 }
 public enum DanmakuParser {
     public static func parse(_ data:Data)->[Danmaku] {
+        decodeList(data) ?? []
+    }
+    static func decodeList(_ data: Data) -> [Danmaku]? {
         let delegate=Delegate();let parser=XMLParser(data:data)
         parser.shouldResolveExternalEntities=false;parser.delegate=delegate
-        guard parser.parse() else { return [] }
+        guard parser.parse(), delegate.root == "i" else { return nil }
         return delegate.items.sorted { $0.time < $1.time }
     }
     /// Visible standard comments, using binary search on the sorted timeline.
@@ -24,8 +27,10 @@ public enum DanmakuParser {
         return Array(items[max(start,end-limit)..<end])
     }
     private final class Delegate:NSObject,XMLParserDelegate {
+        var root: String?
         var items:[Danmaku]=[],attributes:[String]=[],text="",inside=false
         func parser(_ parser:XMLParser,didStartElement elementName:String,namespaceURI:String?,qualifiedName:String?,attributes attributeDict:[String:String]) {
+            if root == nil { root = elementName }
             if elementName=="d" { inside=true;text="";attributes=(attributeDict["p"] ?? "").components(separatedBy:",") }
         }
         func parser(_ parser:XMLParser,foundCharacters string:String) { if inside { text += string } }
@@ -39,5 +44,19 @@ public enum DanmakuParser {
 }
 public struct SubtitleCue:Identifiable,Sendable {
     public let id:Int,from:Double,to:Double,text:String
+    /// Cues are sorted by start time. At a boundary the next cue takes priority.
+    public static func text(in cues: [Self], at time: Double, prefixEnds:[Double]=[]) -> String {
+        var lo = 0, hi = cues.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if cues[mid].from <= time { lo = mid + 1 } else { hi = mid }
+        }
+        while lo > 0 {
+            lo -= 1
+            if prefixEnds.count==cues.count,time>=prefixEnds[lo] {break}
+            if time < cues[lo].to { return cues[lo].text }
+        }
+        return ""
+    }
     public init(id:Int,json:JSON) { self.id=id;from=json["from"].double;to=json["to"].double;text=json["content"].string }
 }

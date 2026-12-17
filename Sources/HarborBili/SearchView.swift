@@ -18,7 +18,7 @@ import HarborCore
     private var generation=UUID()
     func load(more:Bool=false) async {
         if more && (loading || !hasMore) {return}
-        if !more {generation=UUID();videos=[];licensedVideos=[];users=[];articles=[];page=1;failure=nil;userFailure=nil}
+        if !more {loading=false;hasMore=false;generation=UUID();videos=[];licensedVideos=[];users=[];articles=[];page=1;failure=nil;userFailure=nil}
         let ticket=generation
         guard !submitted.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {return}
         loading=true;defer {if ticket==generation {loading=false}}

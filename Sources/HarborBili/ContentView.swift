@@ -59,7 +59,7 @@ struct ContentView:View {
                                 AvatarView(source:account.avatar,size:34)
                                 VStack(alignment:.leading,spacing:1) {
                                     Text(account.loggedIn ? account.name:"未登录").font(.headline).lineLimit(1)
-                                    Text(account.loggedIn ? (account.vip ? "大会员":"哔哩哔哩账号"):"登录以同步资料库")
+                                    Text(account.loggedIn ? (account.vip ? "大会员":"普通账号"):"登录以同步资料库")
                                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                 }
                                 .layoutPriority(1)
@@ -131,11 +131,15 @@ struct ContentView:View {
                     playback.player.pause()
                     // 先清空导航栈、下一帧再压入单层详情，避免旧 destination 与新详情同帧过渡造成重叠。
                     var transaction=Transaction();transaction.disablesAnimations=true
-                    if let video=playback.video {
+                    if var video=playback.video {
+                        if let id = video.seasonID, video.episodeID != nil {
+                            video = Video(season:.object(["season_id":.number(Double(id)), "title":.string(video.title), "cover":.string(video.cover)]))
+                        }
+                        let destination = video
                         withTransaction(transaction) { path=[] }
                         DispatchQueue.main.async {
                             var next=Transaction();next.disablesAnimations=true
-                            withTransaction(next) { path=[.video(video)] }
+                            withTransaction(next) { path=[.video(destination)] }
                         }
                     } else {
                         withTransaction(transaction) { path=[] }
@@ -174,6 +178,22 @@ struct ContentView:View {
             .toolbarBackground(presentation.immersive || presentation.toolbarOverCover ? .hidden:.visible,for:.windowToolbar)
             .onReceive(NotificationCenter.default.publisher(for:NSWindow.didEnterFullScreenNotification)) { _ in presentLayoutRefresh() }
             .onReceive(NotificationCenter.default.publisher(for:NSWindow.didExitFullScreenNotification)) { _ in presentLayoutRefresh() }
+            .onReceive(NotificationCenter.default.publisher(for:BiliAPI.sessionRejected, object:BiliAPI.shared)) { _ in
+                guard account.loggedIn, !account.busy, !account.needsLogin else { return }
+                Task { await account.refreshAccess() }
+            }
+            .overlay(alignment:.top) {
+                if account.needsLogin {
+                    HStack(spacing:12) {
+                        Label("登录已失效，请重新验证账号",systemImage:"person.badge.key")
+                        Button("重新登录") { login=true }.buttonStyle(.glassProminent)
+                    }.padding(12).glassEffect(.regular,in:.capsule).padding(.top,36)
+                }
+            }
+            .onChange(of:account.reauthenticated) { _,_ in
+                playback.reloadForAccount()
+                Task { await reload(forceRefresh:true) }
+            }
             .sheet(isPresented:$customizing) {
                 VStack(spacing:0) {
                     HStack { Text("自定义侧栏").font(.title2.bold());Spacer();Button("完成") { customizing=false }.buttonStyle(.glassProminent) }.padding(20)
@@ -187,9 +207,18 @@ struct ContentView:View {
                 path=[];catalogOverCover=nativeCatalog;presentation.toolbarOverCover=nativeCatalog
             }
             .onChange(of:path) { _,value in if value.isEmpty { presentation.toolbarOverCover=catalogOverCover } }
-            .onChange(of:account.mid) { _,_ in
-                path=[];presentation.leavePlayback();playback.cancelPreload();playback.stop();catalog.resetAccountData()
+            .onChange(of:account.mid) { old, new in
+                playback.cancelPreload()
+                catalog.resetAccountData()
+                if old != 0 || new == 0 {
+                    path=[];presentation.leavePlayback();playback.stop()
+                } else if playback.video != nil {
+                    library.select(new)
+                    playback.reloadForAccount()
+                }
+                library.select(new)
             }
+            .onChange(of:account.vip) { _,_ in playback.cancelPreload() }
     }
     /// 全屏切换后强制重建播放器布局，避免 AVPlayerLayer/侧栏沿用旧的全屏尺寸。
     private func presentLayoutRefresh() {
@@ -209,7 +238,7 @@ struct ContentView:View {
         switch raw {
         case Destination.website.rawValue: return URL(string:"https://www.bilibili.com/")
         case Destination.shows.rawValue: return URL(string:"https://show.bilibili.com/")
-        case Destination.space.rawValue where !account.loggedIn: return URL(string:"https://passport.bilibili.com/login")
+        case Destination.space.rawValue: return nil
         default: return nil
         }
     }
@@ -220,7 +249,9 @@ struct ContentView:View {
             })
     }
     @ViewBuilder private var catalogContent:some View {
-        if route == .search {
+        if !account.loggedIn && (route.requiresLogin || [.messages,.following,.space].contains(route)) {
+            LoginInvitation(route:route) { login=true }
+        } else if route == .search {
             NativeSearchView(onVideo:{path.append(.video($0))},onCreator:{path.append(.creator($0))})
         } else if route == .messages {
             MessagesView(refreshID: messageRefreshID)
@@ -255,7 +286,7 @@ struct ContentView:View {
                     if let error=catalog.error {
                         ContentUnavailableView { Label("加载未完成",systemImage:"wifi.exclamationmark") } description:{ Text(error).textSelection(.enabled) } actions:{
                             if route.requiresLogin && !account.loggedIn { Button("登录") { login=true } }
-                            Button("重试") { Task { await reload() } }
+                            Button("重试") { Task { await reload(more:catalog.retryingPage,forceRefresh:true) } }
                         }
                     }
                     if !catalog.videos.isEmpty {
@@ -281,9 +312,9 @@ struct ContentView:View {
                             ForEach(catalog.videos) { video in NavigationLink(value:AppRoute.video(video)) { VideoCard(video:video) }.buttonStyle(.plain) }
                         }
                         }
-                        if !nativeCatalog { AutoLoadFooter(hasMore:catalog.canLoadMore,loading:catalog.loading) { await reload(more:true) } }
+                        if !nativeCatalog { AutoLoadFooter(hasMore:catalog.canLoadMore && catalog.error == nil,loading:catalog.loading) { await reload(more:true) } }
                     } else if !catalog.loading,catalog.error==nil {
-                        ContentUnavailableView(route == .search ? "搜索你想看的内容":"这里还没有视频",systemImage:route.symbol,description:Text(route == .search ? "输入关键词后按回车搜索。":"登录后可查看在线资料库；观看视频后会保存本地进度。"))
+                        ContentUnavailableView(route == .search ? "搜索你想看的内容":"这里还没有视频",systemImage:route.symbol,description:Text(route == .search ? "输入关键词后按回车搜索。":"这里会显示你在「\(route.rawValue)」中保存的内容。"))
                     }
                     if catalog.loading { ProgressView("正在加载…").frame(maxWidth:.infinity).padding() }
                     }.padding(32)
@@ -382,7 +413,6 @@ struct HeroCard:View {
     @State private var seasonBackdrop: NSImage?
     var body:some View {
         GeometryReader { geometry in
-            let textWidth=max(220,min(600,geometry.size.width-88))
             ZStack(alignment:.bottomLeading) {
                 Color.clear
                 LinearGradient(stops:[.init(color:.clear,location:0.2),.init(color:.black.opacity(0.18),location:0.4),.init(color:.black.opacity(0.85),location:1)],startPoint:.top,endPoint:.bottom)
@@ -428,7 +458,7 @@ struct HeroCaption:View {
         VStack(alignment:.leading,spacing:14) {
             HStack(spacing:5) {
                 if video.roomID != nil { Circle().fill(.white).frame(width:5,height:5) }
-                Text(video.roomID == nil ? "热门精选":"直播中").font(.caption.weight(.semibold))
+                Text(video.roomID == nil ? (video.isSeason ? video.accessBadge ?? "影视精选" : "热门精选"):"直播中").font(.caption.weight(.semibold))
             }.padding(.horizontal,10).padding(.vertical,5)
                 .background(video.roomID == nil ? AnyShapeStyle(.clear):AnyShapeStyle(.red.opacity(0.9)),in:.capsule)
                 .glassEffect(video.roomID == nil ? .regular:.identity,in:.capsule)

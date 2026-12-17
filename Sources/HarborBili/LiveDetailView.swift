@@ -21,6 +21,7 @@ struct LiveDetailView:View {
                     LabeledContent("直播分区",value:detail["parent_area_name"].string+" · "+detail["area_name"].string)
                     LabeledContent("房间号",value:String(video.roomID ?? 0))
                     if let failure {Text(failure).foregroundStyle(.red)}
+                    if case .number(0) = detail["live_status"] { AccessBadge(issue: .offline) }
                     Text("播放直播时可查看实时聊天和弹幕。").font(.caption).foregroundStyle(.secondary)
                 }.padding(32)
             }

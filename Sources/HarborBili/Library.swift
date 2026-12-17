@@ -9,10 +9,32 @@ struct WatchRecord:Codable,Identifiable {
 @MainActor @Observable final class LocalLibrary {
     var records:[WatchRecord]=[]
     var notice:String?
-    private let url:URL
-    init() {
-        let base=FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("HarborBili",isDirectory:true)
-        url=base.appendingPathComponent("history.json")
+    private let base:URL
+    private(set) var owner=0
+    private var url:URL { base.appendingPathComponent("history-\(owner).json") }
+    private var legacy:URL { base.appendingPathComponent("history.json") }
+    var legacyAvailable=false
+    init(directory:URL?=nil) {
+        base=directory ?? FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("HarborBili",isDirectory:true)
+        legacyAvailable=FileManager.default.fileExists(atPath:legacy.path)
+        reload()
+    }
+    func select(_ mid:Int) {
+        guard mid != owner else {return}
+        owner=mid
+        reload()
+    }
+    func importLegacy() throws {
+        let old=try JSONDecoder().decode([WatchRecord].self,from:Data(contentsOf:legacy))
+        var seen=Set<String>()
+        let merged=Array((records+old).sorted{$0.updated > $1.updated}.filter{seen.insert($0.id).inserted}.prefix(300))
+        try JSONEncoder().encode(merged).write(to:url,options:[.atomic,.completeFileProtection])
+        records=merged
+        try FileManager.default.moveItem(at:legacy,to:base.appendingPathComponent("history-imported-\(UUID()).json"))
+        legacyAvailable=false
+    }
+    private func reload() {
+        records=[];notice=nil
         do {
             try FileManager.default.createDirectory(at:base,withIntermediateDirectories:true)
             if FileManager.default.fileExists(atPath:url.path) { records=try JSONDecoder().decode([WatchRecord].self,from:Data(contentsOf:url)) }
@@ -20,7 +42,7 @@ struct WatchRecord:Codable,Identifiable {
     }
     func progress(_ bvid:String,cid:Int)->Double { records.first { $0.video.bvid==bvid && $0.cid==cid }?.seconds ?? 0 }
     func save(video:Video,cid:Int,seconds:Double) {
-        guard seconds.isFinite,seconds>=0 else { return }
+        guard seconds.isFinite,seconds>0 else { return }
         records.removeAll { $0.video.bvid == video.bvid && $0.cid == cid };records.insert(WatchRecord(video:video,cid:cid,seconds:seconds,updated:Date()),at:0)
         records=Array(records.prefix(300))
         persist()
@@ -44,6 +66,20 @@ enum Destination:String,CaseIterable,Identifiable {
     var dynamics:[DynamicItem]=[]
     var loading=false
     var error:String?
+    private(set) var retryingPage = false
+    typealias ChannelLoader = @MainActor (BiliChannel, Int, Int) async throws -> (videos:[Video],hasMore:Bool)
+    private let channelLoader: ChannelLoader
+
+    convenience init() {
+        self.init { channel, page, fresh in
+            try await BiliAPI.shared.channel(channel,page:page,fresh:fresh)
+        }
+    }
+
+    init(channelLoader: @escaping ChannelLoader) {
+        self.channelLoader = channelLoader
+    }
+
     var page=1
     var canLoadMore=true
     var folders:[JSON]=[]
@@ -61,23 +97,23 @@ enum Destination:String,CaseIterable,Identifiable {
     }
     func load(_ destination:Destination,keyword:String,account:AccountSession,library:LocalLibrary,more:Bool=false,channel:BiliChannel?=nil,forceRefresh:Bool=false) async {
         let ticket:UUID
-        let key=cacheKey(destination,keyword:keyword,channel:channel)
+        let key=cacheKey(destination,keyword:keyword,channel:channel)+"|\(account.mid)|\(folderID)|\(localHistory)"
         if more { guard !loading,canLoadMore else { return }; ticket=generation }
         else {
             feedFresh &+= 1; ticket=UUID();generation=ticket;loading=false;error=nil;videos=[];dynamics=[];page=1;canLoadMore=true;historyMax="0";historyAt="0";dynamicOffset=""
-            if !forceRefresh,let hit=snapshots[key],!hit.videos.isEmpty,Date().timeIntervalSince(hit.date)<60 {
+            if destination != .history,!forceRefresh,let hit=snapshots[key],!hit.videos.isEmpty,Date().timeIntervalSince(hit.date)<60 {
                 videos=hit.videos;canLoadMore=hit.hasMore;page=hit.page
                 return
             }
         }
-        loading=true;error=nil
+        loading=true;error=nil;retryingPage=false
         defer { if generation==ticket { loading=false } }
         do {
             if destination.requiresLogin && !account.loggedIn { throw BiliError.loginRequired }
             var result:[Video]=[]
             var reportedMore:Bool?
             if let channel {
-                let response=try await BiliAPI.shared.channel(channel,page:page,fresh:feedFresh)
+                let response=try await channelLoader(channel,page,feedFresh)
                 result=response.videos;reportedMore=response.hasMore
             } else {
             switch destination {
@@ -91,10 +127,11 @@ enum Destination:String,CaseIterable,Identifiable {
                     }
                 } else {
                     // 首屏三页并发请求，避免串行等待 3 次往返。
-                    async let first=BiliAPI.shared.homeFeed(page:1,fresh:feedFresh)
-                    async let second=BiliAPI.shared.homeFeed(page:2,fresh:feedFresh)
-                    async let third=BiliAPI.shared.homeFeed(page:3,fresh:feedFresh)
-                    let batches=try await [first,second,third]
+                    async let first=try? BiliAPI.shared.homeFeed(page:1,fresh:feedFresh)
+                    async let second=try? BiliAPI.shared.homeFeed(page:2,fresh:feedFresh)
+                    async let third=try? BiliAPI.shared.homeFeed(page:3,fresh:feedFresh)
+                    let batches=await [first,second,third].compactMap { $0 }
+                    guard !batches.isEmpty else { throw BiliError.invalid("首页暂时无法加载，请稍后刷新。") }
                     for batch in batches {
                         for video in batch where !video.bvid.isEmpty && !seen.contains(video.id) {
                             seen.insert(video.id);result.append(video)
@@ -106,7 +143,7 @@ enum Destination:String,CaseIterable,Identifiable {
             case .history:
                 if !account.loggedIn || localHistory {
                     var seen = Set<String>()
-                    result = library.records.map(\.video).filter { seen.insert($0.bvid).inserted }
+                    result = library.records.map { record in var video=record.video;video.resumeCID=record.cid;return video }.filter { seen.insert($0.bvid).inserted }
                 }
                 else {
                     let data=try await BiliAPI.shared.request("/x/web-interface/history/cursor",["max":historyMax,"view_at":historyAt,"business":"archive","ps":"20"])
@@ -114,14 +151,18 @@ enum Destination:String,CaseIterable,Identifiable {
                     historyMax=data["cursor"]["max"].string;historyAt=data["cursor"]["view_at"].string
                     result=data["list"].array.compactMap { entry in
                         guard entry["history"]["business"].string=="archive" else { return nil }
-                        return Video(.object(["bvid":entry["history"]["bvid"],"aid":entry["history"]["oid"],"title":entry["title"],"pic":entry["cover"],"author":entry["author_name"],"mid":entry["author_mid"],"duration":entry["duration"]]))
+                        var video=Video(.object(["bvid":entry["history"]["bvid"],"aid":entry["history"]["oid"],"title":entry["title"],"pic":entry["cover"],"author":entry["author_name"],"mid":entry["author_mid"],"duration":entry["duration"]]))
+                        video.resumeCID=entry["history"]["cid"].int
+                        return video
                     }
                 }
             case .later:
                 result=try await BiliAPI.shared.request("/x/v2/history/toview")["list"].array.map { Video($0) }
             case .favorites:
                 if folders.isEmpty {
-                    folders=try await BiliAPI.shared.request("/x/v3/fav/folder/created/list-all",["up_mid":"\(account.mid)"])["list"].array
+                    let fetched=try await BiliAPI.shared.request("/x/v3/fav/folder/created/list-all",["up_mid":"\(account.mid)"])["list"].array
+                    guard generation==ticket else { return }
+                    folders=fetched
                 }
                 if folderID==0 { folderID=folders.first?["id"].int ?? 0 }
                 if folderID != 0 {
@@ -142,7 +183,7 @@ enum Destination:String,CaseIterable,Identifiable {
             }
             }
             guard generation==ticket else { return }
-            let existing=Set(videos.map(\.id));let fresh=result.filter { !existing.contains($0.id) && !$0.bvid.isEmpty };videos += fresh
+            var existing=Set(videos.map(\.id));let fresh=result.filter { !$0.bvid.isEmpty && existing.insert($0.id).inserted };videos += fresh
             canLoadMore = ([.home,.search,.favorites].contains(destination) && result.count>=(destination == .home ? 12:20))
                 || (destination == .history && account.loggedIn && !localHistory && result.count>=20)
                 || (destination == .dynamic && !dynamicOffset.isEmpty && !result.isEmpty)
@@ -150,9 +191,19 @@ enum Destination:String,CaseIterable,Identifiable {
             if more && fresh.isEmpty { canLoadMore=false }
             // 首页首屏已消费 1-3 页，下一页应从 4 开始。
             if !more,destination == .home,channel == nil { page=3 }
-            if !more,!videos.isEmpty { snapshots[key]=Snapshot(videos:videos,hasMore:canLoadMore,page:page+1,date:Date()) }
+            if destination != .history,!more,!videos.isEmpty { snapshots[key]=Snapshot(videos:videos,hasMore:canLoadMore,page:page+1,date:Date()) }
             page += 1
-        } catch { if generation==ticket { self.error=error.localizedDescription } }
+        } catch is CancellationError {
+            return
+        } catch {
+            guard generation==ticket else { return }
+            retryingPage=more
+            if ViewingIssue.resolve(error) == .limited {
+                self.error=ViewingIssue.limited.detail(for:account.loggedIn ? .standard : .guest)
+            } else {
+                self.error=error.localizedDescription
+            }
+        }
     }
-    func resetAccountData() { generation=UUID();videos=[];folders=[];folderID=0;loading=false;snapshots.removeAll() }
+    func resetAccountData() { generation=UUID();dynamics=[];error=nil;retryingPage=false;videos=[];folders=[];folderID=0;loading=false;snapshots.removeAll() }
 }

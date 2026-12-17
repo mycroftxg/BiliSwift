@@ -96,7 +96,7 @@ import CryptoKit
                 guard !info.draft, !info.prerelease else {
                     throw UpdateError("GitHub 尚未发布稳定版本")
                 }
-                if let version = try newerVersion(for: info.tag_name) {
+                if let version = try newerVersion(for: info.tag_name, notes:info.notes) {
                     let filename = "BiliSwift-\(version).dmg"
                     guard let asset = info.assets.first(where: { $0.name == filename && $0.state == "uploaded" }),
                           asset.size > 0, let digest = Self.sha256(from: asset.digest) else {
@@ -112,12 +112,19 @@ import CryptoKit
         }
     }
 
-    private func newerVersion(for tag: String) throws -> String? {
+    nonisolated static func releaseBuild(_ notes:String?)->Int? {
+        guard let line=notes?.split(separator:"\n").first(where:{$0.hasPrefix("Build ")}) else {return nil}
+        return Int(line.dropFirst(6).trimmingCharacters(in:.whitespacesAndNewlines))
+    }
+    private func newerVersion(for tag: String, notes:String?=nil) throws -> String? {
         let version = String(tag.dropFirst())
         guard tag.hasPrefix("v"), let latest = Self.versionParts(version),
               let current = Self.versionParts(currentVersion) else {
             throw UpdateError("GitHub 发布版本格式不受支持")
         }
+        if latest==current,let build=Self.releaseBuild(notes),
+           let installed=Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String,
+           let local=Int(installed),build>local {return version}
         return current.lexicographicallyPrecedes(latest) ? version : nil
     }
 

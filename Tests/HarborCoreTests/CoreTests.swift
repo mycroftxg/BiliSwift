@@ -165,20 +165,36 @@ func nativeQRChallengeUsesOfficialPassport() async throws {
     #expect(video.viewLabel.contains("万播放"))
 }
 @Test(.enabled(if: ProcessInfo.processInfo.environment["HARBOR_LIVE_TESTS"] == "1"))
-func nativeChannelAndSearchSources() async throws {
+func nativeChannelSources() async throws {
     let api=BiliAPI()
     for id in ["douga","game","ai","music","anime","movie","guochuang","tv","documentary","variety"] {
         let channel=try #require(BiliChannel.find(id))
+        print("channel",id)
         let first=try await api.channel(channel)
         #expect(!first.videos.isEmpty)
         #expect(first.videos.allSatisfy{!$0.bvid.isEmpty && !$0.title.isEmpty})
         try await Task.sleep(for:.milliseconds(180))
     }
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["HARBOR_LIVE_TESTS"] == "1"))
+func nativeUserSearch() async throws {
+    let api=BiliAPI()
     let users=try await api.searchResults("小lin",scope:.user)
     #expect(!users["result"].array.isEmpty)
     #expect(!Creator(try #require(users["result"].array.first)).recent.isEmpty)
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["HARBOR_LIVE_TESTS"] == "1"))
+func nativeSeasonSearch() async throws {
+    let api=BiliAPI()
     let seasons=try await api.searchResults("鬼灭",scope:.bangumi)
     #expect(!seasons["result"].array.isEmpty)
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["HARBOR_LIVE_TESTS"] == "1"))
+func nativeSeasonEpisodes() async throws {
+    let api=BiliAPI()
     let season=try await api.season(47836)
     #expect(!season["episodes"].array.isEmpty)
     let lives=try await api.liveRooms()

@@ -5,6 +5,15 @@ import HarborCore
 
 /// Private loopback-only DASH/fMP4 → HLS byte-range gateway. No transcoding and no remote listener.
 actor MediaGateway {
+    enum TrackFailure: LocalizedError {
+        case audio(Error), video(Error)
+        var errorDescription: String? {
+            switch self {
+            case .audio(let error): return "音轨读取失败：" + error.localizedDescription
+            case .video(let error): return "视频读取失败：" + error.localizedDescription
+            }
+        }
+    }
     enum Resource { case text(Data), media([URL]),playlist(URL),stream(URL) }
     private var resources: [String: Resource] = [:]
     private var stopped=false
@@ -30,8 +39,25 @@ actor MediaGateway {
     private var activeRanges: [RangeKey: Task<(Data, HTTPURLResponse), Error>] = [:]
     private var preferredCDN: [[URL]: URL] = [:]
     private var vodRoutes: [[String]] = []
+    private var pinnedMaster: String?
+
+    // A long run of failed candidate playlists must not evict the still-playing item.
+    func retainCurrent(_ master: URL) { pinnedMaster = master.path }
     private var liveMap:[URL:String]=[:]
     private var liveOrder:[URL]=[]
+    private var playlistOrder:[URL]=[]
+    private var metadata:[URL:MediaMetadata]=[:]
+    private var startup:Task<Void,Error>?
+    func info(_ track:MediaTrack)->MediaMetadata { metadata[track.url] ?? MediaMetadata(Data()) }
+    private func inspect(_ track:MediaTrack?) async -> MediaMetadata {
+        guard let track,track.advanced,track.initialization.length<=1024*1024 else { return MediaMetadata(Data()) }
+        if let cached=metadata[track.url] {return cached}
+        guard let (data,_)=try? await fetch(track.urls,span:track.initialization) else {return MediaMetadata(Data())}
+        let value=MediaMetadata(data)
+        if metadata.count>=64 {metadata.removeAll()}
+        metadata[track.url]=value
+        return value
+    }
     private var listener: NWListener?
     private var port: UInt16 = 0
     private let token = UUID().uuidString
@@ -43,7 +69,16 @@ actor MediaGateway {
     deinit {session.invalidateAndCancel()}
     func start() async throws {
         guard !stopped else {throw CancellationError()}
-        if listener != nil { return }
+        if port != 0 {return}
+        if let startup {return try await startup.value}
+        let pending=Task { try await self.bind() }
+        startup=pending
+        defer { startup=nil }
+        do {try await pending.value}
+        catch {listener?.cancel();listener=nil;throw error}
+    }
+    private func bind() async throws {
+        guard !stopped else {throw CancellationError()}
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         let listener = try NWListener(using: parameters)
@@ -64,13 +99,13 @@ actor MediaGateway {
             }
             listener.start(queue: .global(qos:.userInitiated))
         }
-        guard let bound = listener.port else { throw BiliError.invalid("无法启动本机媒体网关") }
+        guard !stopped,let bound = listener.port else { throw BiliError.invalid("无法启动本机媒体网关") }
         port = bound.rawValue
     }
     func stop() {
         clearWarmRanges()
         for task in activeRanges.values { task.cancel() };activeRanges.removeAll()
-        stopped=true;listener?.cancel();listener=nil;resources.removeAll();vodRoutes.removeAll();preferredCDN.removeAll();liveMap.removeAll();liveOrder.removeAll()
+        stopped=true;listener?.cancel();listener=nil;resources.removeAll();vodRoutes.removeAll();preferredCDN.removeAll();liveMap.removeAll();liveOrder.removeAll();playlistOrder.removeAll();metadata.removeAll()
         for request in requests.values {request.cancel()}
         for connection in connections.values {connection.cancel()};connections.removeAll()
     }
@@ -280,7 +315,13 @@ actor MediaGateway {
         let playlist=url.path.lowercased().hasSuffix(".m3u8")
         let path="/\(token)/live/\(UUID().uuidString)"+(playlist ? ".m3u8":".bin")
         resources[path]=playlist ? .playlist(url):.stream(url);liveMap[url]=path
-        if !playlist {
+        if playlist {
+            playlistOrder.append(url)
+            while playlistOrder.count>64 {
+                let old=playlistOrder.removeFirst()
+                if let route=liveMap.removeValue(forKey:old) {resources.removeValue(forKey:route)}
+            }
+        } else {
             liveOrder.append(url)
             while liveOrder.count>512 {let old=liveOrder.removeFirst();if let route=liveMap.removeValue(forKey:old){resources.removeValue(forKey:route)}}
         }
@@ -319,11 +360,16 @@ actor MediaGateway {
     }
     private func segments(for track: MediaTrack?) async throws -> [MediaSegment]? {
         guard let track else { return nil }
-        let (index, _) = try await fetch(track.urls, span: track.index)
-        return try SegmentIndex.parse(index, absoluteOffset: track.index.offset)
+        do {
+            let (index, _) = try await fetch(track.urls, span: track.index)
+            return try SegmentIndex.parse(index, absoluteOffset: track.index.offset)
+        } catch {
+            try Task.checkCancellation()
+            throw track.audio ? TrackFailure.audio(error) : TrackFailure.video(error)
+        }
     }
 
-    func prepare(video:MediaTrack,audio:MediaTrack?,warmAt:Double?=nil) async throws -> URL {
+    func prepare(video:MediaTrack,audio:MediaTrack?,warmAt:Double?=nil,validateAt:Double?=nil) async throws -> URL {
         try await start()
         var prepared: [String: Resource] = [:]
         let generation = UUID().uuidString
@@ -333,6 +379,18 @@ actor MediaGateway {
         async let audioSegmentsRequest = segments(for: audio)
         let (videoSegments, audioSegments) = try await (videoSegmentsRequest, audioSegmentsRequest)
         guard let videoSegments else { throw BiliError.invalid("缺少视频索引") }
+        if let position = validateAt {
+            // Keep the old item playing until both streams can serve data near the playhead.
+            clearWarmRanges()
+            let ticket = warmGeneration
+            async let videoCheck: Void = checkRange(video, segments:videoSegments, at:position, ticket:ticket)
+            async let audioCheck: Void = checkRange(audio, segments:audioSegments ?? [], at:position, ticket:ticket)
+            _ = try await (videoCheck, audioCheck)
+            try Task.checkCancellation()
+        }
+        async let videoInfo=inspect(video)
+        async let soundInfo=inspect(audio)
+        let (videoMetadata,audioMetadata)=await (videoInfo,soundInfo)
         prepared[videoPath] = .media(video.urls)
         prepared[base+"/video.m3u8"] = .text(Data(SegmentIndex.playlist(track:video,segments:videoSegments,resource:videoPath).utf8))
         var lines = ["#EXTM3U","#EXT-X-VERSION:7"]
@@ -342,20 +400,23 @@ actor MediaGateway {
             let path = base+"/audio.mp4"
             prepared[path] = .media(audio.urls)
             prepared[base+"/audio.m3u8"] = .text(Data(SegmentIndex.playlist(track:audio,segments:segments,resource:path).utf8))
-            lines.append("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"音轨\",DEFAULT=YES,AUTOSELECT=YES,URI=\"\(base)/audio.m3u8\"")
+            let channels=audio.hlsCodec=="ec-3" ? audioMetadata.joc.map { ",CHANNELS=\"\($0)/JOC\"" } ?? "":""
+            lines.append("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"音轨\",DEFAULT=YES,AUTOSELECT=YES,URI=\"\(base)/audio.m3u8\"\(channels)")
             codecs += "," + audio.hlsCodec; bandwidth += audio.bandwidth
         }
         var attributes = "BANDWIDTH=\(max(1,bandwidth)),CODECS=\"\(codecs)\",RESOLUTION=\(video.width)x\(video.height)"
         if audio != nil { attributes += ",AUDIO=\"audio\"" }
-        if video.quality == 125 || video.codec.hasPrefix("dvh1.05.") || video.codec.hasPrefix("dvhe.05.") { attributes += ",VIDEO-RANGE=PQ" }
-        // Dolby Vision and immersive audio remain experimental until real-device validation.
+        attributes += videoMetadata.attributes(for:video)
         lines += ["#EXT-X-STREAM-INF:"+attributes,base+"/video.m3u8"]
         prepared[base+"/master.m3u8"] = .text(Data((lines.joined(separator:"\n")+"\n").utf8))
         guard !stopped, !Task.isCancelled else { throw CancellationError() }
         resources.merge(prepared) { _, new in new }
         vodRoutes.append(Array(prepared.keys))
-        if vodRoutes.count > 18 {
-            for route in vodRoutes.removeFirst() { resources.removeValue(forKey: route) }
+        if vodRoutes.count > 18, let index = vodRoutes.firstIndex(where: { paths in
+            guard let pinnedMaster else { return true }
+            return !paths.contains(pinnedMaster)
+        }) {
+            for route in vodRoutes.remove(at:index) { resources.removeValue(forKey: route) }
         }
         if let warmAt {
             clearWarmRanges()
@@ -369,6 +430,27 @@ actor MediaGateway {
         }
         return URL(string:"http://127.0.0.1:\(port)\(base)/master.m3u8")!
     }
+    private func checkRange(_ track:MediaTrack?, segments:[MediaSegment], at position:Double, ticket:UUID) async throws {
+        guard let track else { return }
+        var end = 0.0
+        let segment = segments.first { end += $0.duration; return end > position } ?? segments.last
+        guard let segment else { throw BiliError.invalid("当前进度没有媒体分段") }
+        for span in [track.initialization, segment.span] {
+            try Task.checkCancellation()
+            // Avoid holding an entire large 4K segment solely for a probe.
+            let probe = ByteSpan(offset:span.offset,length:min(span.length, 4 * 1024 * 1024))
+            let result: (Data, HTTPURLResponse)
+            do { result = try await fetch(track.urls,span:probe) }
+            catch {
+                try Task.checkCancellation()
+                throw track.audio ? TrackFailure.audio(error) : TrackFailure.video(error)
+            }
+            if ticket == warmGeneration && probe.length == span.length {
+                warmRanges[RangeKey(urls:track.urls,offset:span.offset,length:span.length)] = result
+            }
+        }
+    }
+
     private func warm(_ track: MediaTrack?, segments: [MediaSegment], at position: Double, ticket: UUID) async {
         guard let track else { return }
         var end = 0.0

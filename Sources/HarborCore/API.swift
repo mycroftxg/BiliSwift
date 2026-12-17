@@ -2,6 +2,7 @@ import Foundation
 
 public actor BiliAPI {
     public static let shared = BiliAPI()
+    public static let sessionRejected = Notification.Name("HarborCore.SessionRejected")
     private var cookie = ""
     private var mixin: String?
     private let session: URLSession
@@ -29,10 +30,12 @@ public actor BiliAPI {
     public func request(_ path: String, _ parameters: [String: String] = [:], post: Bool = false, signed: Bool = false,host:String="api.bilibili.com") async throws -> JSON {
         guard ["api.bilibili.com","api.live.bilibili.com"].contains(host) else {throw BiliError.invalid("不受信任的接口主机")}
         guard path.hasPrefix("/"), !path.hasPrefix("//"), !path.contains("?") else { throw BiliError.invalid("无效接口路径") }
+        let requestGeneration = seasonSession
         var params = parameters
         if signed {
             if mixin == nil {
                 let nav = try await request("/x/web-interface/nav")
+                guard requestGeneration == seasonSession else { throw CancellationError() }
                 func stem(_ value: String) -> String { URL(string: value)?.deletingPathExtension().lastPathComponent ?? "" }
                 mixin = try WBI.key(image: stem(nav["wbi_img"]["img_url"].string), sub: stem(nav["wbi_img"]["sub_url"].string))
             }
@@ -59,13 +62,18 @@ public actor BiliAPI {
         request.setValue(host=="api.live.bilibili.com" ? "https://live.bilibili.com":"https://www.bilibili.com", forHTTPHeaderField: "Origin")
         if !cookie.isEmpty { request.setValue(cookie, forHTTPHeaderField: "Cookie") }
         if post { request.httpBody = Data(WBI.query(params).utf8); request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type") }
+        let requestSession = seasonSession
         let (data, response) = try await session.data(for: request)
+        guard requestSession == seasonSession else { throw CancellationError() }
         guard let http=response as? HTTPURLResponse else {throw BiliError.invalid("无效服务器响应")}
         guard (200..<300).contains(http.statusCode) else {throw BiliError.http(http.statusCode)}
         let root = try JSONDecoder().decode(JSON.self, from: data)
         let code = root["code"].int
         // nav returns signing keys even when logged out.
         guard code == 0 || (path == "/x/web-interface/nav" && code == -101) else {
+            if code == -101, requestSession == seasonSession, !cookie.isEmpty {
+                NotificationCenter.default.post(name: Self.sessionRejected, object: self)
+            }
             if code == -403 || code == -352 { mixin = nil }
             throw BiliError.server(code, root["message"].string)
         }
@@ -92,7 +100,7 @@ public actor BiliAPI {
             let data=try await request("/pgc/player/web/v2/playurl",["ep_id":"\(episodeID)","cid":"\(cid)","qn":"\(quality)","fnval":"4048","fnver":"0","fourk":"1"])
             let info=data["video_info"]
             if info["code"].int != 0 { throw BiliError.server(info["code"].int,info["message"].string) }
-            return PlaybackManifest(info["dash"]["video"].array.isEmpty ? data:info)
+            return PlaybackManifest(info["dash"]["video"].array.isEmpty && !data["dash"]["video"].array.isEmpty ? data:info, context:data)
         }
         return PlaybackManifest(try await request("/x/player/wbi/playurl", ["bvid":bvid,"cid":"\(cid)","qn":"\(quality)","fnval":"4048","fnver":"0","fourk":"1"], signed:true))
     }
@@ -107,7 +115,7 @@ public actor BiliAPI {
             async let requestB=request("/pgc/season/index/result",["season_type":"\(type)","type":"1","st":"\(type)","page":"\(pageB)","pagesize":"24","order":"3","sort":"0"])
             async let requestC=request("/pgc/season/index/result",["season_type":"\(type)","type":"1","st":"\(type)","page":"\(pageC)","pagesize":"24","order":"3","sort":"0"])
             let (dataA,dataB,dataC)=try await (requestA,requestB,requestC)
-            var items:[JSON]=dataA["list"].array+dataB["list"].array+dataC["list"].array
+            let items:[JSON]=dataA["list"].array+dataB["list"].array+dataC["list"].array
             let hasNext=dataC["has_next"].int==1
             var seen=Set<Int>()
             var unique:[JSON]=[]
@@ -216,28 +224,59 @@ public actor BiliAPI {
     public func liveRoom(_ id:Int) async throws -> JSON {try await request("/room/v1/Room/get_info",["room_id":"\(id)"],host:"api.live.bilibili.com")}
     public func liveStream(_ id:Int,qn:Int?=nil) async throws -> LiveStream {
         let data=try await request("/xlive/web-room/v2/index/getRoomPlayInfo",["room_id":"\(id)","protocol":"0,1","format":"0,1,2","codec":"0,1","qn":qn.map(String.init) ?? "10000","platform":"web","ptype":"8"],host:"api.live.bilibili.com")
-        let playurl=data["playurl_info"]["playurl"]
-        var qualities=playurl["g_qn_desc"].array.map { LiveQuality(id:$0["qn"].int,label:$0["desc"].string.isEmpty ? "\($0["qn"].int)P":$0["desc"].string) }
-        var current=playurl["g_qn"].int
-        // 收集全部可用 HLS 候选（不同 CDN 节点 / 编码），播放失败时逐个回退。
-        var candidates:[URL]=[]
-        var seen=Set<String>()
-        for stream in playurl["stream"].array where stream["protocol_name"].string=="http_hls" {
+        if case .number(0) = data["live_status"] { throw ViewingIssue.offline }
+        return try Self.liveOptions(data["playurl_info"]["playurl"], requested: qn)
+    }
+
+    public func confirmedLiveQualities(roomID: Int, stream: LiveStream) async -> [LiveQuality] {
+        await Self.confirmedOptions(stream) { qn in
+            try await self.liveStream(roomID, qn: qn).current
+        }
+    }
+
+    static func confirmedOptions(_ stream: LiveStream, probe: @Sendable (Int) async throws -> Int) async -> [LiveQuality] {
+        var result: [LiveQuality] = []
+        for tier in stream.qualities {
+            if Task.isCancelled { return [] }
+            if tier.id == stream.current {
+                result.append(tier)
+            } else if (try? await probe(tier.id)) == tier.id {
+                result.append(tier)
+            }
+        }
+        return result
+    }
+
+    static func liveOptions(_ playurl: JSON, requested: Int?) throws -> LiveStream {
+        // g_qn_desc names tiers across protocols. Only compatible HLS codecs advertise our choices.
+        var labels: [Int:String] = [:]
+        for row in playurl["g_qn_desc"].array where !row["desc"].string.isEmpty {
+            labels[row["qn"].int] = row["desc"].string
+        }
+        var offered = Set<Int>()
+        var routes: [(quality: Int, url: URL)] = []
+        for stream in playurl["stream"].array where stream["protocol_name"].string == "http_hls" {
             for format in stream["format"].array {
                 for codec in format["codec"].array where ["avc","hevc"].contains(codec["codec_name"].string) {
-                    if qualities.isEmpty { qualities=codec["accept_qn"].array.map { LiveQuality(id:$0.int,label:"\($0.int)P") } }
-                    if current==0 { current=codec["current_qn"].int }
+                    let base = codec["base_url"].string
+                    guard !base.isEmpty else { continue }
+                    let current = codec["current_qn"].int > 0 ? codec["current_qn"].int : playurl["g_qn"].int
                     for info in codec["url_info"].array {
-                        guard let url=URL(string:info["host"].string+codec["base_url"].string+info["extra"].string),
-                              url.scheme=="https",MediaTrack.allowedHost(url.host),
-                              !seen.contains(url.absoluteString) else { continue }
-                        seen.insert(url.absoluteString);candidates.append(url)
+                        guard let url = URL(string:info["host"].string + base + info["extra"].string),
+                              url.scheme == "https", MediaTrack.allowedHost(url.host) else { continue }
+                        routes.append((current, url))
+                        offered.formUnion(codec["accept_qn"].array.map(\.int).filter { $0 > 0 })
+                        if current > 0 { offered.insert(current) }
                     }
                 }
             }
         }
-        guard !candidates.isEmpty else { throw BiliError.invalid("直播间暂未返回兼容的 HLS 直播流，可能尚未开播或需要账号权限。") }
-        return LiveStream(urls:Array(candidates.prefix(6)),qualities:qualities.sorted { $0.id>$1.id },current:current)
+        guard let first = routes.first else { throw BiliError.invalid("直播间暂未提供兼容的 HLS 线路，请重试或前往官方直播间。") }
+        let current = requested.flatMap { target in routes.contains { $0.quality == target } ? target : nil } ?? first.quality
+        var seen = Set<URL>()
+        let urls = routes.filter { $0.quality == current && seen.insert($0.url).inserted }.map(\.url)
+        let qualities = offered.sorted(by: >).map { LiveQuality(id:$0, label:labels[$0] ?? "档位 \($0)") }
+        return LiveStream(urls:Array(urls.prefix(6)), qualities:qualities, current:current)
     }
     /// 当前登录账号资料（含自己空间头图）。
     public func myInfo() async throws -> JSON { try await request("/x/space/myinfo") }
